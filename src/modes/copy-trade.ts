@@ -26,7 +26,7 @@ export function createCopyTrader(): CopyTrader {
     async start(config: SniperConfig): Promise<void> {
       const connection = createConnection(config);
       const watcher = createCopyWatcher(connection, config.copyTrade);
-      const executor = createBuyExecutor();
+      const executor = createBuyExecutor({ connection, config });
       watcherStop = () => watcher.stop();
 
       log.info("copy-trade starting", {
@@ -47,7 +47,7 @@ export function createCopyTrader(): CopyTrader {
 
       if (!config.dryRun) {
         log.warn(
-          "live mode enabled — mirrored buys still refuse until swap encoding is implemented; watching/filters will run",
+          "live mode enabled — mirrored buys will encode/sign/send (Pump.fun or Jupiter); ensure wallet has SOL",
         );
       }
 

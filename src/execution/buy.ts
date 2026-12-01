@@ -1,15 +1,262 @@
-import type { BuyExecutor, BuyResult, SwapIntent } from "./types.js";
+import {
+  Connection,
+  Keypair,
+  PublicKey,
+  ComputeBudgetProgram,
+  TransactionMessage,
+  VersionedTransaction,
+  LAMPORTS_PER_SOL,
+} from "@solana/web3.js";
+import type { SniperConfig } from "../types.js";
+import { loadKeypair } from "../wallet.js";
 import { log } from "../logger.js";
+import type { BuyExecutor, BuyResult, SwapIntent } from "./types.js";
+import {
+  buildPumpBuyExactSolInIxs,
+  decodeBondingCurve,
+  decodePumpGlobal,
+  applySlippageMinOut,
+  isSolPairedCurve,
+  pickFeeRecipient,
+  quoteTokensOutForSolIn,
+  resolveTokenProgram,
+  bondingCurvePda,
+  PUMP_GLOBAL_PDA,
+} from "./pumpfun.js";
+import { buildSignedJupiterBuy } from "./jupiter.js";
+
+const LAMPORTS_PER_SOL_BI = BigInt(LAMPORTS_PER_SOL);
+
+export interface BuyExecutorDeps {
+  connection: Connection;
+  config: SniperConfig;
+  /** Optional override for tests (avoids reading a key file). */
+  keypair?: Keypair;
+}
+
+function solToLamports(amountSol: number): bigint {
+  if (!(amountSol > 0) || !Number.isFinite(amountSol)) {
+    throw new Error(`amountSol must be > 0 (got ${amountSol})`);
+  }
+  // Round to nearest lamport; avoid float drift on typical 0.0x sizes.
+  return BigInt(Math.round(amountSol * LAMPORTS_PER_SOL));
+}
+
+function isValidMintString(mint: string): boolean {
+  try {
+    // Reject mock fixture placeholders early.
+    if (mint.startsWith("unknown-") || mint.startsWith("Blacklisted")) {
+      return false;
+    }
+    // Validates base58 + length; mints need not be on-curve.
+    new PublicKey(mint);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function sendAndConfirm(
+  connection: Connection,
+  rawTransaction: Buffer | Uint8Array,
+  label: string,
+): Promise<string> {
+  const signature = await connection.sendRawTransaction(rawTransaction, {
+    skipPreflight: false,
+    preflightCommitment: "confirmed",
+    maxRetries: 3,
+  });
+  log.info("tx submitted — awaiting confirmation", { signature, label });
+
+  const latest = await connection.getLatestBlockhash("confirmed");
+  const conf = await connection.confirmTransaction(
+    {
+      signature,
+      blockhash: latest.blockhash,
+      lastValidBlockHeight: latest.lastValidBlockHeight,
+    },
+    "confirmed",
+  );
+  if (conf.value.err) {
+    throw new Error(
+      `tx confirmed with error: ${JSON.stringify(conf.value.err)} sig=${signature}`,
+    );
+  }
+  return signature;
+}
+
+async function executePumpBuy(
+  connection: Connection,
+  payer: Keypair,
+  intent: SwapIntent,
+  spendableLamports: bigint,
+): Promise<BuyResult> {
+  const mint = new PublicKey(intent.mint);
+  const curvePk = bondingCurvePda(mint);
+
+  const [globalInfo, curveInfo, mintInfo] = await Promise.all([
+    connection.getAccountInfo(PUMP_GLOBAL_PDA, "confirmed"),
+    connection.getAccountInfo(curvePk, "confirmed"),
+    connection.getAccountInfo(mint, "confirmed"),
+  ]);
+
+  if (!globalInfo?.data) {
+    throw new Error("pump global account missing on this cluster");
+  }
+  if (!curveInfo?.data) {
+    throw new Error(
+      `no pump bonding curve for mint ${intent.mint} (graduated or wrong venue?)`,
+    );
+  }
+  if (!mintInfo?.data) {
+    throw new Error(`mint account not found: ${intent.mint}`);
+  }
+
+  const global = decodePumpGlobal(Buffer.from(globalInfo.data));
+  const curve = decodeBondingCurve(Buffer.from(curveInfo.data));
+
+  if (curve.complete) {
+    throw new Error(
+      "pump bonding curve complete (migrated) — use Jupiter / Raydium path",
+    );
+  }
+  if (!isSolPairedCurve(curve)) {
+    throw new Error(
+      `pump curve quote mint ${curve.quoteMint.toBase58()} is not SOL-paired; native encode supports SOL only`,
+    );
+  }
+  if (curve.isCashbackCoin) {
+    log.warn(
+      "cashback coin detected — buy_exact_sol_in may require extra remaining accounts; attempting standard encode",
+      { mint: intent.mint },
+    );
+  }
+
+  const protocolFeeBps = global.feeBasisPoints;
+  const creatorFeeBps =
+    curve.creator.equals(PublicKey.default) ? 0n : global.creatorFeeBasisPoints;
+
+  const expectedTokens = quoteTokensOutForSolIn({
+    spendableSolIn: spendableLamports,
+    virtualTokenReserves: curve.virtualTokenReserves,
+    virtualQuoteReserves: curve.virtualQuoteReserves,
+    protocolFeeBps,
+    creatorFeeBps,
+  });
+  const minTokensOut = applySlippageMinOut(expectedTokens, intent.slippageBps);
+  const feeRecipient = pickFeeRecipient(global, curve);
+  const tokenProgram = resolveTokenProgram(mintInfo.owner);
+
+  const buyIxs = buildPumpBuyExactSolInIxs({
+    mint,
+    user: payer.publicKey,
+    feeRecipient,
+    creator: curve.creator,
+    tokenProgram,
+    spendableSolIn: spendableLamports,
+    minTokensOut,
+    trackVolume: false,
+    createAtaIfMissing: true,
+  });
+
+  const modifyCu = ComputeBudgetProgram.setComputeUnitLimit({
+    units: 400_000,
+  });
+  const modifyFee = ComputeBudgetProgram.setComputeUnitPrice({
+    microLamports: 50_000,
+  });
+
+  const { blockhash, lastValidBlockHeight } =
+    await connection.getLatestBlockhash("confirmed");
+  const message = new TransactionMessage({
+    payerKey: payer.publicKey,
+    recentBlockhash: blockhash,
+    instructions: [modifyCu, modifyFee, ...buyIxs],
+  }).compileToV0Message();
+
+  const tx = new VersionedTransaction(message);
+  tx.sign([payer]);
+
+  log.info("LIVE pump buy — encoded buy_exact_sol_in", {
+    mint: intent.mint,
+    amountSol: intent.amountSol,
+    spendableLamports: spendableLamports.toString(),
+    expectedTokens: expectedTokens.toString(),
+    minTokensOut: minTokensOut.toString(),
+    slippageBps: intent.slippageBps,
+    feeRecipient: feeRecipient.toBase58(),
+    tokenProgram: tokenProgram.toBase58(),
+    source: intent.source,
+  });
+
+  const signature = await sendAndConfirm(
+    connection,
+    Buffer.from(tx.serialize()),
+    "pumpfun",
+  );
+
+  // Silence unused var lint if compilers complain — lastValidBlockHeight used via confirm path above.
+  void lastValidBlockHeight;
+
+  return {
+    ok: true,
+    signature,
+    detail: `live pump buy submitted: mint=${intent.mint} sol=${intent.amountSol} sig=${signature}`,
+  };
+}
+
+async function executeJupiterBuy(
+  connection: Connection,
+  payer: Keypair,
+  intent: SwapIntent,
+  spendableLamports: bigint,
+): Promise<BuyResult> {
+  log.info("LIVE jupiter buy — quoting", {
+    mint: intent.mint,
+    amountSol: intent.amountSol,
+    spendableLamports: spendableLamports.toString(),
+    slippageBps: intent.slippageBps,
+    venue: intent.venue,
+    source: intent.source,
+  });
+
+  const built = await buildSignedJupiterBuy({
+    connection,
+    payer,
+    outputMint: intent.mint,
+    amountLamports: spendableLamports,
+    slippageBps: intent.slippageBps,
+  });
+
+  log.info("LIVE jupiter buy — encoded swap", {
+    mint: intent.mint,
+    inAmount: built.quote.inAmount,
+    outAmount: built.quote.outAmount,
+    otherAmountThreshold: built.quote.otherAmountThreshold,
+  });
+
+  const signature = await sendAndConfirm(
+    connection,
+    built.rawTransaction,
+    "jupiter",
+  );
+
+  return {
+    ok: true,
+    signature,
+    detail: `live jupiter buy submitted: mint=${intent.mint} sol=${intent.amountSol} out≈${built.quote.outAmount} sig=${signature}`,
+  };
+}
 
 /**
- * Default buy executor.
- * Dry-run: log the intent and return success without broadcasting.
- * Live: gated — Pump.fun / Raydium swap encoding is not implemented yet.
- *
- * TODO(live-swap): encode Pump.fun buy (bonding-curve) and/or Jupiter /
- * Raydium swap instructions, sign with the configured keypair, and send.
+ * Shared buy executor for launch + copy modes.
+ * Dry-run: log only. Live (`--no-dry-run`): encode + sign + send.
+ * - pumpfun → native buy_exact_sol_in (falls back to Jupiter if curve missing/complete)
+ * - raydium / unknown → Jupiter Swap API
  */
-export function createBuyExecutor(): BuyExecutor {
+export function createBuyExecutor(deps: BuyExecutorDeps): BuyExecutor {
+  const { connection, config } = deps;
+
   return {
     async execute(intent: SwapIntent): Promise<BuyResult> {
       if (intent.dryRun) {
@@ -28,17 +275,106 @@ export function createBuyExecutor(): BuyExecutor {
         };
       }
 
-      // Safety gate: refuse live until swap encoding lands.
-      log.warn("LIVE buy refused — swap encoding not implemented", {
+      // --- Live gates ---
+      if (!(intent.amountSol > 0)) {
+        return { ok: false, detail: `live buy refused: amountSol must be > 0` };
+      }
+      if (intent.amountSol > config.maxSolPerTrade + 1e-12) {
+        return {
+          ok: false,
+          detail: `live buy refused: amountSol ${intent.amountSol} exceeds maxSolPerTrade ${config.maxSolPerTrade}`,
+        };
+      }
+      if (!(intent.slippageBps >= 0)) {
+        return {
+          ok: false,
+          detail: `live buy refused: invalid slippageBps ${intent.slippageBps}`,
+        };
+      }
+      if (!isValidMintString(intent.mint)) {
+        return {
+          ok: false,
+          detail: `live buy refused: mint is not a valid pubkey (${intent.mint})`,
+        };
+      }
+
+      let payer: Keypair;
+      try {
+        payer = deps.keypair ?? loadKeypair(config.walletKeyPath);
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        log.warn("LIVE buy refused — wallet unavailable", { detail });
+        return { ok: false, detail: `live buy refused: ${detail}` };
+      }
+
+      const spendableLamports = solToLamports(intent.amountSol);
+      if (spendableLamports <= 0n) {
+        return {
+          ok: false,
+          detail: "live buy refused: amount rounds to 0 lamports",
+        };
+      }
+
+      const balance = await connection.getBalance(payer.publicKey, "confirmed");
+      // Leave headroom for ATA rent + fees (~0.01 SOL).
+      const headroom = 10_000_000;
+      if (balance < Number(spendableLamports) + headroom) {
+        return {
+          ok: false,
+          detail: `live buy refused: insufficient SOL balance (${balance} lamports) for spend ${spendableLamports} + fees; wallet=${payer.publicKey.toBase58()}`,
+        };
+      }
+
+      log.info("LIVE buy starting", {
+        wallet: payer.publicKey.toBase58(),
         mint: intent.mint,
         amountSol: intent.amountSol,
         venue: intent.venue,
+        source: intent.source,
       });
-      return {
-        ok: false,
-        detail:
-          "live swap encoding not implemented (TODO: Pump.fun / Raydium instruction build + sign/send)",
-      };
+
+      try {
+        if (intent.venue === "pumpfun") {
+          try {
+            return await executePumpBuy(
+              connection,
+              payer,
+              intent,
+              spendableLamports,
+            );
+          } catch (pumpErr) {
+            const pumpDetail =
+              pumpErr instanceof Error ? pumpErr.message : String(pumpErr);
+            log.warn("pump encode/submit failed — trying Jupiter fallback", {
+              mint: intent.mint,
+              detail: pumpDetail,
+            });
+            return await executeJupiterBuy(
+              connection,
+              payer,
+              intent,
+              spendableLamports,
+            );
+          }
+        }
+
+        // Raydium + unknown (incl. Jupiter-routed copy signals): Jupiter swap.
+        return await executeJupiterBuy(
+          connection,
+          payer,
+          intent,
+          spendableLamports,
+        );
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        log.error("LIVE buy failed", {
+          mint: intent.mint,
+          amountSol: intent.amountSol,
+          venue: intent.venue,
+          detail,
+        });
+        return { ok: false, detail: `live buy failed: ${detail}` };
+      }
     },
   };
 }

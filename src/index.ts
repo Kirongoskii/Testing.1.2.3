@@ -20,7 +20,10 @@ function addSharedOptions(cmd: Command): Command {
     .addOption(
       new Option("--dry-run", "Refuse to send transactions (default)").default(true),
     )
-    .option("--no-dry-run", "Allow live trading path (swap encoding still TODO)");
+    .option(
+      "--no-dry-run",
+      "Allow live trading (encode/sign/send; requires wallet key + SOL)",
+    );
 }
 
 async function boot(
@@ -70,7 +73,7 @@ async function runLaunch(opts: CliOpts): Promise<void> {
 
   if (!config.dryRun) {
     log.warn(
-      "dry-run OFF — live swap encoding is not implemented; detection will run but buys refuse to broadcast",
+      "dry-run OFF — live buys will be signed and broadcast (Pump.fun / Jupiter)",
     );
   }
 
@@ -83,7 +86,7 @@ async function runCopy(opts: CliOpts): Promise<void> {
 
   if (!config.dryRun) {
     log.warn(
-      "dry-run OFF — live swap encoding is not implemented; watching will run but mirrored buys refuse to broadcast",
+      "dry-run OFF — mirrored buys will be signed and broadcast (Pump.fun / Jupiter)",
     );
   }
 
@@ -110,7 +113,7 @@ addSharedOptions(
   program
     .name("sniper")
     .description("Solana memecoin sniper CLI")
-    .version("0.3.0"),
+    .version("0.4.0"),
 ).option(
   "--mode <mode>",
   "Legacy entry mode: ready | launch | copy (prefer subcommands)",
