@@ -1,6 +1,6 @@
 # Solana sniper (CLI)
 
-TypeScript Node CLI for Solana memecoin sniping. Phase 1 skeleton is in place; **phase 2 new-launch sniping** runs in dry-run by default (mock fixtures or RPC log subscriptions). Copy-trading remains a stub. Live swap encoding is not implemented yet.
+TypeScript Node CLI for Solana memecoin sniping. **Phase 2 launch sniping** and **phase 3 wallet copy-trading** both run in dry-run by default (mock fixtures or RPC log subscriptions). Live swap encoding is not implemented yet — buys are logged / refused, never broadcast.
 
 ## Requirements
 
@@ -22,12 +22,15 @@ Edit `config.yaml` and/or `.env`:
 | --- | --- | --- | --- |
 | RPC URL | `rpcUrl` | `SOLANA_RPC_URL` | Required for readiness check |
 | Wallet key path | `walletKeyPath` | `WALLET_KEY_PATH` | Local path to keypair JSON; do not commit |
-| Max SOL / trade | `maxSolPerTrade` | `MAX_SOL_PER_TRADE` | Risk cap |
+| Max SOL / trade | `maxSolPerTrade` | `MAX_SOL_PER_TRADE` | Global risk cap |
 | Slippage (bps) | `slippageBps` | `SLIPPAGE_BPS` | 100 = 1% |
 | Dry-run | `dryRun` | `DRY_RUN` | **Defaults to true** |
 | Launch source | `launch.source.kind` | `LAUNCH_SOURCE` | `mock` (default) or `logs` |
-| Mock count | `launch.source.mockCount` | `LAUNCH_MOCK_COUNT` | Fixtures then exit |
-| Mock interval | `launch.source.mockIntervalMs` | `LAUNCH_MOCK_INTERVAL_MS` | Ms between fixtures |
+| Copy source | `copyTrade.source.kind` | `COPY_SOURCE` | `mock` (default) or `logs` |
+| Copy wallets | `copyTrade.wallets` | `COPY_WALLETS` | Comma-separated base58; required for logs |
+| Copy max SOL | `copyTrade.maxSolPerCopy` | `COPY_MAX_SOL` | Also capped by `maxSolPerTrade` |
+| Copy size % | `copyTrade.maxSizeFraction` | `COPY_MAX_SIZE_FRACTION` | Fraction of source buy (0–1] |
+| Copy lag | `copyTrade.lagMs` | `COPY_LAG_MS` | Delay before mirror |
 
 Precedence: defaults ← YAML ← env ← `--dry-run` / `--no-dry-run` / `--source`.
 
@@ -59,42 +62,54 @@ You should see candidates, filter decisions, and `DRY-RUN buy — would execute 
 
 ### Live log subscription (best-effort)
 
-Subscribe to Pump.fun / Raydium program logs over the RPC websocket:
-
 ```bash
 npm run sniper -- launch --dry-run --source logs
 ```
 
 Public RPC websockets are often rate-limited or flaky. Prefer a private RPC for `logs`, or stay on `mock` for demos.
 
-Detection notes:
+## Run wallet copy-trading (dry-run)
 
-- **Pump.fun** program `6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P` — looks for `Instruction: Create` / `CreateV2` in logs
-- **Raydium** AMM V4 / CPMM — looks for initialize / create-pool style log lines
-- Mint extraction is best-effort from the confirmed parsed transaction (no Pump.fun IDL decode yet)
-
-### Filters (configurable under `launch.filters`)
-
-- `requireNoMintAuthority` / `requireNoFreezeAuthority`
-- `minLiquiditySol` (+ `allowUnknownLiquidity`)
-- `maxNameLength`, `blockNameKeywords` (e.g. `rug`, `scam`)
-- `cooldownMs` between successful buy intents
-
-### Live path
-
-`--no-dry-run` runs detection and filters, but the buy executor **refuses to broadcast** until swap instruction encoding lands (see TODO in `src/execution/buy.ts`).
-
-```bash
-npm run sniper -- launch --no-dry-run --source mock
-```
-
-## Copy-trade stub
+Default copy source is **mock** — emits fixture wallet buys, applies filters/size caps, logs dry-run mirrors, exits:
 
 ```bash
 npm run sniper -- copy --dry-run
 ```
 
-Still throws until phase 3.
+You should see copy candidates, at least one filter reject (blacklisted mint fixture), and `DRY-RUN buy` lines with `source: "copy"`.
+
+### Live wallet watching (best-effort)
+
+Subscribe to `onLogs` for each wallet in `copyTrade.wallets`:
+
+```bash
+# config.yaml: copyTrade.wallets: ["YourTargetWallet..."]
+npm run sniper -- copy --dry-run --source logs
+```
+
+**Public RPC limitations (logs mode):**
+
+- Websocket `onLogs(wallet)` is frequently rate-limited or dropped on public endpoints
+- Each signal triggers a parsed-transaction HTTP fetch (extra load / lag)
+- Buy detection is heuristic (SOL balance drop + non-WSOL token gain + known swap programs) — no IDL decode
+- Prefer a private / dedicated RPC for live watching; use `mock` for CI and demos
+
+### Copy filters & sizing (`copyTrade`)
+
+- **Wallets** — allowlist of base58 pubkeys to watch (`wallets`)
+- **Size caps** — `min(maxSolPerTrade, maxSolPerCopy, sourceAmountSol * maxSizeFraction)`
+- **Lag / confirm** — optional `requireConfirmation` + `confirmCommitment`, then `lagMs` delay (confirmation skipped for mock signatures)
+- **Token allow/blacklist** — `tokenAllowlist` / `tokenBlacklist`
+- **Program filters** — empty `programAllowlist` defaults to Pump.fun + Raydium + Jupiter v6; `programBlacklist` always excludes
+- **Cooldown** — `cooldownMs` between successful mirrored intents
+
+### Live path
+
+`--no-dry-run` runs watching and filters, but the shared buy executor **refuses to broadcast** until swap instruction encoding lands (see TODO in `src/execution/buy.ts`).
+
+```bash
+npm run sniper -- copy --no-dry-run --source mock
+```
 
 ## Project layout
 
@@ -106,15 +121,19 @@ src/
   logger.ts                Simple timestamped logs
   types.ts                 Config + mode interfaces
   execution/
-    types.ts               Shared SwapIntent / BuyExecutor
+    types.ts               Shared SwapIntent / BuyExecutor / CopySignal
     buy.ts                 Dry-run logger + live gate (TODO encode)
   launch/
     programs.ts            Pump.fun / Raydium program IDs
     detect.ts              mock fixtures + RPC logs detector
     filters.ts             Authority / liquidity / name heuristics
+  copy/
+    programs.ts            Jupiter + re-exports of launch program IDs
+    watch.ts               mock fixtures + wallet onLogs watcher
+    filters.ts             Wallet / token / program filters + size cap
   modes/
     launch-sniper.ts       Wires detect → filter → buy
-    copy-trade.ts          Phase 3 stub (untouched)
+    copy-trade.ts          Wires watch → filter → size → buy
 config.example.yaml
 .env.example
 ```

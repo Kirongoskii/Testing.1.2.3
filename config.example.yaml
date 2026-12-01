@@ -38,7 +38,30 @@ launch:
       - rug
       - scam
 
-# Phase 3 stub (unused)
-# copyTrade:
-#   enabled: false
-#   wallets: []
+# Wallet copy-trading
+copyTrade:
+  source:
+    # mock = fixture stream (works offline / CI); logs = onLogs per watched wallet
+    kind: mock
+    mockIntervalMs: 400
+    mockCount: 3
+  # Base58 wallets to watch. Required for --source logs; optional for mock.
+  wallets: []
+  # Cap mirrored spend (also capped by maxSolPerTrade)
+  maxSolPerCopy: 0.05
+  # Mirror at most this fraction of the source buy size (1 = 100%)
+  maxSizeFraction: 1
+  # Delay after detection (+ optional confirm) before mirroring
+  lagMs: 0
+  # Wait for source signature confirmation before mirroring (skipped for mock sigs)
+  requireConfirmation: true
+  confirmCommitment: confirmed
+  # Empty allowlist = all mints allowed (unless blacklisted)
+  tokenAllowlist: []
+  # Demo default matches a mock fixture so dry-run shows a filter reject
+  tokenBlacklist:
+    - BlacklistedMint11111111111111111111111111111
+  # Empty = default Pump.fun + Raydium + Jupiter v6
+  programAllowlist: []
+  programBlacklist: []
+  cooldownMs: 0

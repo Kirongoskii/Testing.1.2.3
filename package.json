@@ -1,7 +1,7 @@
 {
   "name": "solana-sniper",
-  "version": "0.2.0",
-  "description": "Solana memecoin sniper CLI (launch sniping + dry-run)",
+  "version": "0.3.0",
+  "description": "Solana memecoin sniper CLI (launch sniping + wallet copy-trading)",
   "private": true,
   "type": "module",
   "bin": {

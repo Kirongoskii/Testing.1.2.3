@@ -26,6 +26,24 @@ export interface LaunchCandidate {
   raw?: Record<string, unknown>;
 }
 
+/**
+ * A detected buy from a watched wallet that may be mirrored.
+ * Produced by the copy-trade watcher (mock fixtures or RPC logs).
+ */
+export interface CopySignal {
+  sourceWallet: string;
+  /** Token mint purchased by the source wallet. */
+  mint: string;
+  /** Estimated SOL the source spent (for size-fraction capping). */
+  sourceAmountSol: number;
+  venue: LaunchCandidate["venue"];
+  /** Primary swap program id when known. */
+  programId: string;
+  signature: string;
+  slot?: number;
+  raw?: Record<string, unknown>;
+}
+
 /** Normalized buy request shared across modes. */
 export interface SwapIntent {
   source: SignalSource;
