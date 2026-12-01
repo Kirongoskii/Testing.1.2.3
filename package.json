@@ -1,7 +1,7 @@
 {
   "name": "solana-sniper",
-  "version": "0.1.0",
-  "description": "Solana memecoin sniper CLI (phase 1 skeleton)",
+  "version": "0.2.0",
+  "description": "Solana memecoin sniper CLI (launch sniping + dry-run)",
   "private": true,
   "type": "module",
   "bin": {
