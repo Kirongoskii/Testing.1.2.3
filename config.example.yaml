@@ -13,9 +13,32 @@ slippageBps: 100
 # Default true — CLI refuses to broadcast txs while dry-run is on
 dryRun: true
 
-# Phase 2+ stubs (unused in phase 1)
-# launch:
-#   enabled: false
+# New-launch sniping (Pump.fun / Raydium-class)
+launch:
+  # Raise for live ops to space buys; 0 is fine for mock demos
+  cooldownMs: 0
+  source:
+    # mock = fixture stream (works offline / CI); logs = RPC websocket subscriptions
+    kind: mock
+    venues:
+      - pumpfun
+      - raydium
+    mockIntervalMs: 400
+    # Emit this many fixtures then exit (0 = fixture list length)
+    mockCount: 3
+  filters:
+    requireNoMintAuthority: true
+    requireNoFreezeAuthority: true
+    # 0 disables liquidity floor; set e.g. 1 for 1 SOL minimum when known
+    minLiquiditySol: 0
+    allowUnknownLiquidity: true
+    allowUnknownAuthorities: true
+    maxNameLength: 32
+    blockNameKeywords:
+      - rug
+      - scam
+
+# Phase 3 stub (unused)
 # copyTrade:
 #   enabled: false
 #   wallets: []
