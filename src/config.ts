@@ -3,6 +3,10 @@ import { resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { config as loadDotenv } from "dotenv";
 import type {
+  CopyConfirmCommitment,
+  CopySourceConfig,
+  CopySourceKind,
+  CopyTradeConfig,
   LaunchConfig,
   LaunchFiltersConfig,
   LaunchSourceConfig,
@@ -35,6 +39,28 @@ const DEFAULT_LAUNCH: LaunchConfig = {
   cooldownMs: 0,
 };
 
+const DEFAULT_COPY_SOURCE: CopySourceConfig = {
+  kind: "mock",
+  mockIntervalMs: 400,
+  mockCount: 3,
+};
+
+const DEFAULT_COPY: CopyTradeConfig = {
+  source: DEFAULT_COPY_SOURCE,
+  wallets: [],
+  maxSolPerCopy: 0.05,
+  maxSizeFraction: 1,
+  lagMs: 0,
+  requireConfirmation: true,
+  confirmCommitment: "confirmed",
+  tokenAllowlist: [],
+  /** Matches mock fixture mint so dry-run demos show a filter reject. */
+  tokenBlacklist: ["BlacklistedMint11111111111111111111111111111"],
+  programAllowlist: [],
+  programBlacklist: [],
+  cooldownMs: 0,
+};
+
 const DEFAULTS: SniperConfig = {
   rpcUrl: "https://api.mainnet-beta.solana.com",
   walletKeyPath: "./wallet.json",
@@ -42,6 +68,7 @@ const DEFAULTS: SniperConfig = {
   slippageBps: 100,
   dryRun: true,
   launch: DEFAULT_LAUNCH,
+  copyTrade: DEFAULT_COPY,
 };
 
 function parseBool(value: string | undefined, fallback: boolean): boolean {
@@ -65,6 +92,11 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return null;
 }
 
+function parseStringList(value: unknown, fallback: string[]): string[] {
+  if (!Array.isArray(value)) return [...fallback];
+  return value.filter((item): item is string => typeof item === "string");
+}
+
 function parseVenues(value: unknown, fallback: LaunchVenueConfig[]): LaunchVenueConfig[] {
   if (!Array.isArray(value)) return fallback;
   const out: LaunchVenueConfig[] = [];
@@ -76,6 +108,21 @@ function parseVenues(value: unknown, fallback: LaunchVenueConfig[]): LaunchVenue
 
 function parseSourceKind(value: unknown, fallback: LaunchSourceKind): LaunchSourceKind {
   if (value === "mock" || value === "logs") return value;
+  return fallback;
+}
+
+function parseCopySourceKind(value: unknown, fallback: CopySourceKind): CopySourceKind {
+  if (value === "mock" || value === "logs") return value;
+  return fallback;
+}
+
+function parseConfirmCommitment(
+  value: unknown,
+  fallback: CopyConfirmCommitment,
+): CopyConfirmCommitment {
+  if (value === "processed" || value === "confirmed" || value === "finalized") {
+    return value;
+  }
   return fallback;
 }
 
@@ -154,6 +201,73 @@ function parseLaunch(
   };
 }
 
+function cloneCopy(base: CopyTradeConfig): CopyTradeConfig {
+  return {
+    source: { ...base.source },
+    wallets: [...base.wallets],
+    maxSolPerCopy: base.maxSolPerCopy,
+    maxSizeFraction: base.maxSizeFraction,
+    lagMs: base.lagMs,
+    requireConfirmation: base.requireConfirmation,
+    confirmCommitment: base.confirmCommitment,
+    tokenAllowlist: [...base.tokenAllowlist],
+    tokenBlacklist: [...base.tokenBlacklist],
+    programAllowlist: [...base.programAllowlist],
+    programBlacklist: [...base.programBlacklist],
+    cooldownMs: base.cooldownMs,
+  };
+}
+
+function parseCopyTrade(
+  raw: Record<string, unknown> | null,
+  base: CopyTradeConfig,
+): CopyTradeConfig {
+  if (!raw) return cloneCopy(base);
+
+  const sourceRaw = asRecord(raw.source);
+
+  const source: CopySourceConfig = {
+    kind: parseCopySourceKind(sourceRaw?.kind ?? raw.sourceKind, base.source.kind),
+    mockIntervalMs:
+      typeof sourceRaw?.mockIntervalMs === "number"
+        ? sourceRaw.mockIntervalMs
+        : typeof raw.mockIntervalMs === "number"
+          ? raw.mockIntervalMs
+          : base.source.mockIntervalMs,
+    mockCount:
+      typeof sourceRaw?.mockCount === "number"
+        ? sourceRaw.mockCount
+        : typeof raw.mockCount === "number"
+          ? raw.mockCount
+          : base.source.mockCount,
+  };
+
+  return {
+    source,
+    wallets: parseStringList(raw.wallets, base.wallets),
+    maxSolPerCopy:
+      typeof raw.maxSolPerCopy === "number" ? raw.maxSolPerCopy : base.maxSolPerCopy,
+    maxSizeFraction:
+      typeof raw.maxSizeFraction === "number"
+        ? raw.maxSizeFraction
+        : base.maxSizeFraction,
+    lagMs: typeof raw.lagMs === "number" ? raw.lagMs : base.lagMs,
+    requireConfirmation:
+      typeof raw.requireConfirmation === "boolean"
+        ? raw.requireConfirmation
+        : base.requireConfirmation,
+    confirmCommitment: parseConfirmCommitment(
+      raw.confirmCommitment,
+      base.confirmCommitment,
+    ),
+    tokenAllowlist: parseStringList(raw.tokenAllowlist, base.tokenAllowlist),
+    tokenBlacklist: parseStringList(raw.tokenBlacklist, base.tokenBlacklist),
+    programAllowlist: parseStringList(raw.programAllowlist, base.programAllowlist),
+    programBlacklist: parseStringList(raw.programBlacklist, base.programBlacklist),
+    cooldownMs: typeof raw.cooldownMs === "number" ? raw.cooldownMs : base.cooldownMs,
+  };
+}
+
 function fromYamlFile(path: string): Partial<SniperConfig> {
   if (!existsSync(path)) return {};
   const raw = readFileSync(path, "utf8");
@@ -168,6 +282,9 @@ function fromYamlFile(path: string): Partial<SniperConfig> {
   if (typeof data.dryRun === "boolean") out.dryRun = data.dryRun;
   if (data.launch !== undefined) {
     out.launch = parseLaunch(asRecord(data.launch), DEFAULT_LAUNCH);
+  }
+  if (data.copyTrade !== undefined) {
+    out.copyTrade = parseCopyTrade(asRecord(data.copyTrade), DEFAULT_COPY);
   }
   return out;
 }
@@ -203,6 +320,44 @@ function fromEnv(): Partial<SniperConfig> {
   if (Object.keys(launchPatch).length > 0) {
     out.launch = parseLaunch(launchPatch, DEFAULT_LAUNCH);
   }
+
+  const copyPatch: Record<string, unknown> = {};
+  if (process.env.COPY_SOURCE) copyPatch.sourceKind = process.env.COPY_SOURCE;
+  if (process.env.COPY_MOCK_COUNT !== undefined) {
+    copyPatch.mockCount = parseNumber(
+      process.env.COPY_MOCK_COUNT,
+      DEFAULT_COPY_SOURCE.mockCount,
+    );
+  }
+  if (process.env.COPY_MOCK_INTERVAL_MS !== undefined) {
+    copyPatch.mockIntervalMs = parseNumber(
+      process.env.COPY_MOCK_INTERVAL_MS,
+      DEFAULT_COPY_SOURCE.mockIntervalMs,
+    );
+  }
+  if (process.env.COPY_WALLETS) {
+    copyPatch.wallets = process.env.COPY_WALLETS.split(",")
+      .map((w) => w.trim())
+      .filter(Boolean);
+  }
+  if (process.env.COPY_MAX_SOL !== undefined) {
+    copyPatch.maxSolPerCopy = parseNumber(
+      process.env.COPY_MAX_SOL,
+      DEFAULT_COPY.maxSolPerCopy,
+    );
+  }
+  if (process.env.COPY_MAX_SIZE_FRACTION !== undefined) {
+    copyPatch.maxSizeFraction = parseNumber(
+      process.env.COPY_MAX_SIZE_FRACTION,
+      DEFAULT_COPY.maxSizeFraction,
+    );
+  }
+  if (process.env.COPY_LAG_MS !== undefined) {
+    copyPatch.lagMs = parseNumber(process.env.COPY_LAG_MS, DEFAULT_COPY.lagMs);
+  }
+  if (Object.keys(copyPatch).length > 0) {
+    out.copyTrade = parseCopyTrade(copyPatch, DEFAULT_COPY);
+  }
   return out;
 }
 
@@ -213,6 +368,8 @@ export interface LoadConfigOptions {
   dryRunOverride?: boolean;
   /** CLI --source mock|logs override for launch mode. */
   launchSourceOverride?: LaunchSourceKind;
+  /** CLI --source mock|logs override for copy mode. */
+  copySourceOverride?: CopySourceKind;
 }
 
 /**
@@ -242,11 +399,36 @@ export function loadConfig(options: LoadConfigOptions = {}): SniperConfig {
       )
     : launchFromYaml;
 
+  const copyBase = parseCopyTrade(null, DEFAULT_COPY);
+  const copyFromYaml = yaml.copyTrade ?? copyBase;
+  const copyFromEnv = env.copyTrade
+    ? parseCopyTrade(
+        {
+          sourceKind: env.copyTrade.source.kind,
+          mockIntervalMs: env.copyTrade.source.mockIntervalMs,
+          mockCount: env.copyTrade.source.mockCount,
+          wallets: env.copyTrade.wallets,
+          maxSolPerCopy: env.copyTrade.maxSolPerCopy,
+          maxSizeFraction: env.copyTrade.maxSizeFraction,
+          lagMs: env.copyTrade.lagMs,
+          requireConfirmation: env.copyTrade.requireConfirmation,
+          confirmCommitment: env.copyTrade.confirmCommitment,
+          tokenAllowlist: env.copyTrade.tokenAllowlist,
+          tokenBlacklist: env.copyTrade.tokenBlacklist,
+          programAllowlist: env.copyTrade.programAllowlist,
+          programBlacklist: env.copyTrade.programBlacklist,
+          cooldownMs: env.copyTrade.cooldownMs,
+        },
+        copyFromYaml,
+      )
+    : copyFromYaml;
+
   const merged: SniperConfig = {
     ...DEFAULTS,
     ...yaml,
     ...env,
     launch: launchFromEnv,
+    copyTrade: copyFromEnv,
   };
 
   if (options.dryRunOverride !== undefined) {
@@ -268,6 +450,16 @@ export function loadConfig(options: LoadConfigOptions = {}): SniperConfig {
     };
   }
 
+  if (options.copySourceOverride) {
+    merged.copyTrade = {
+      ...cloneCopy(merged.copyTrade),
+      source: {
+        ...merged.copyTrade.source,
+        kind: options.copySourceOverride,
+      },
+    };
+  }
+
   if (!(merged.maxSolPerTrade > 0)) {
     throw new Error(`maxSolPerTrade must be > 0 (got ${merged.maxSolPerTrade})`);
   }
@@ -283,6 +475,32 @@ export function loadConfig(options: LoadConfigOptions = {}): SniperConfig {
   if (!(merged.launch.source.mockIntervalMs > 0)) {
     throw new Error(
       `launch.source.mockIntervalMs must be > 0 (got ${merged.launch.source.mockIntervalMs})`,
+    );
+  }
+  if (!(merged.copyTrade.maxSolPerCopy > 0)) {
+    throw new Error(
+      `copyTrade.maxSolPerCopy must be > 0 (got ${merged.copyTrade.maxSolPerCopy})`,
+    );
+  }
+  if (
+    !(merged.copyTrade.maxSizeFraction > 0) ||
+    merged.copyTrade.maxSizeFraction > 1
+  ) {
+    throw new Error(
+      `copyTrade.maxSizeFraction must be in (0, 1] (got ${merged.copyTrade.maxSizeFraction})`,
+    );
+  }
+  if (!(merged.copyTrade.lagMs >= 0)) {
+    throw new Error(`copyTrade.lagMs must be >= 0 (got ${merged.copyTrade.lagMs})`);
+  }
+  if (!(merged.copyTrade.cooldownMs >= 0)) {
+    throw new Error(
+      `copyTrade.cooldownMs must be >= 0 (got ${merged.copyTrade.cooldownMs})`,
+    );
+  }
+  if (!(merged.copyTrade.source.mockIntervalMs > 0)) {
+    throw new Error(
+      `copyTrade.source.mockIntervalMs must be > 0 (got ${merged.copyTrade.source.mockIntervalMs})`,
     );
   }
 

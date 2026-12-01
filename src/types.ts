@@ -38,6 +38,47 @@ export interface LaunchConfig {
   cooldownMs: number;
 }
 
+export type CopySourceKind = "mock" | "logs";
+
+export type CopyConfirmCommitment = "processed" | "confirmed" | "finalized";
+
+export interface CopySourceConfig {
+  kind: CopySourceKind;
+  /** Mock only: ms between fixture signals. */
+  mockIntervalMs: number;
+  /** Mock only: number of fixtures to emit then exit (0 = fixture list length). */
+  mockCount: number;
+}
+
+/** Wallet copy-trading settings. */
+export interface CopyTradeConfig {
+  source: CopySourceConfig;
+  /** Base58 wallets to watch. Mock mode uses fixtures even if empty. */
+  wallets: string[];
+  /** Cap mirrored spend in SOL (also capped by maxSolPerTrade). */
+  maxSolPerCopy: number;
+  /** Mirror at most this fraction of the source buy (0–1]. */
+  maxSizeFraction: number;
+  /** Delay after detection (and optional confirm) before mirroring. */
+  lagMs: number;
+  /** Wait for the source signature to reach this commitment before mirroring. */
+  requireConfirmation: boolean;
+  confirmCommitment: CopyConfirmCommitment;
+  /** Mint allowlist (empty = all allowed unless blacklisted). */
+  tokenAllowlist: string[];
+  /** Mint blacklist. */
+  tokenBlacklist: string[];
+  /**
+   * Swap program allowlist. Empty = default Pump.fun + Raydium (+ Jupiter when present).
+   * Non-empty: only mirror txs that touch one of these programs.
+   */
+  programAllowlist: string[];
+  /** Programs to ignore even if otherwise matched. */
+  programBlacklist: string[];
+  /** Minimum ms between successful mirrored buys. */
+  cooldownMs: number;
+}
+
 export interface SniperConfig {
   rpcUrl: string;
   walletKeyPath: string;
@@ -46,6 +87,7 @@ export interface SniperConfig {
   /** When true, never broadcast transactions. Defaults to true. */
   dryRun: boolean;
   launch: LaunchConfig;
+  copyTrade: CopyTradeConfig;
 }
 
 export interface RpcReadiness {
@@ -65,8 +107,8 @@ export interface LaunchSniper {
 }
 
 /**
- * Phase 3: wallet copy-trading entrypoint.
- * Watch configured wallets and mirror swaps under size / lag rules.
+ * Wallet copy-trading entrypoint.
+ * Watch configured wallets (or mock fixtures) and mirror swaps under size / lag rules.
  */
 export interface CopyTrader {
   start(config: SniperConfig): Promise<void>;

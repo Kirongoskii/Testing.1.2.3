@@ -5,7 +5,7 @@ import { checkReadiness, createConnection, formatReadiness } from "./rpc.js";
 import { log } from "./logger.js";
 import { createLaunchSniper } from "./modes/launch-sniper.js";
 import { createCopyTrader } from "./modes/copy-trade.js";
-import type { LaunchSourceKind, SniperConfig } from "./types.js";
+import type { CopySourceKind, LaunchSourceKind, SniperConfig } from "./types.js";
 
 interface CliOpts {
   config: string;
@@ -23,16 +23,20 @@ function addSharedOptions(cmd: Command): Command {
     .option("--no-dry-run", "Allow live trading path (swap encoding still TODO)");
 }
 
-async function boot(opts: CliOpts): Promise<SniperConfig> {
+async function boot(
+  opts: CliOpts,
+  mode: "ready" | "launch" | "copy",
+): Promise<SniperConfig> {
   const sourceOverride =
-    opts.source === "mock" || opts.source === "logs"
-      ? (opts.source as LaunchSourceKind)
-      : undefined;
+    opts.source === "mock" || opts.source === "logs" ? opts.source : undefined;
 
   const config = loadConfig({
     configPath: opts.config,
     dryRunOverride: opts.dryRun,
-    launchSourceOverride: sourceOverride,
+    launchSourceOverride:
+      mode === "launch" ? (sourceOverride as LaunchSourceKind | undefined) : undefined,
+    copySourceOverride:
+      mode === "copy" ? (sourceOverride as CopySourceKind | undefined) : undefined,
   });
 
   log.info("config loaded", {
@@ -57,12 +61,12 @@ async function boot(opts: CliOpts): Promise<SniperConfig> {
 }
 
 async function runReady(opts: CliOpts): Promise<void> {
-  await boot(opts);
+  await boot(opts, "ready");
   log.info("ready — use `sniper launch` or `sniper copy` for entry modes");
 }
 
 async function runLaunch(opts: CliOpts): Promise<void> {
-  const config = await boot(opts);
+  const config = await boot(opts, "launch");
 
   if (!config.dryRun) {
     log.warn(
@@ -75,7 +79,14 @@ async function runLaunch(opts: CliOpts): Promise<void> {
 }
 
 async function runCopy(opts: CliOpts): Promise<void> {
-  const config = await boot(opts);
+  const config = await boot(opts, "copy");
+
+  if (!config.dryRun) {
+    log.warn(
+      "dry-run OFF — live swap encoding is not implemented; watching will run but mirrored buys refuse to broadcast",
+    );
+  }
+
   const trader = createCopyTrader();
   await trader.start(config);
 }
@@ -99,7 +110,7 @@ addSharedOptions(
   program
     .name("sniper")
     .description("Solana memecoin sniper CLI")
-    .version("0.2.0"),
+    .version("0.3.0"),
 ).option(
   "--mode <mode>",
   "Legacy entry mode: ready | launch | copy (prefer subcommands)",
@@ -120,26 +131,34 @@ addSharedOptions(
 ).action(wrap(runLaunch));
 
 addSharedOptions(
-  program.command("copy").description("Wallet copy-trading (stub)"),
+  program
+    .command("copy")
+    .description("Wallet copy-trading")
+    .option(
+      "--source <source>",
+      "Copy signal source: mock (fixtures, default for demos/CI) | logs (wallet RPC websocket)",
+    ),
 ).action(wrap(runCopy));
 
 // Default / legacy: `sniper --dry-run` or `sniper --mode launch`
-program.action(wrap(async (opts) => {
-  const mode = (opts.mode ?? "ready").toLowerCase();
-  if (mode === "ready") {
-    await runReady(opts);
-    return;
-  }
-  if (mode === "launch") {
-    await runLaunch(opts);
-    return;
-  }
-  if (mode === "copy") {
-    await runCopy(opts);
-    return;
-  }
-  log.error(`unknown mode: ${opts.mode} (use ready | launch | copy)`);
-  process.exitCode = 1;
-}));
+program.action(
+  wrap(async (opts) => {
+    const mode = (opts.mode ?? "ready").toLowerCase();
+    if (mode === "ready") {
+      await runReady(opts);
+      return;
+    }
+    if (mode === "launch") {
+      await runLaunch(opts);
+      return;
+    }
+    if (mode === "copy") {
+      await runCopy(opts);
+      return;
+    }
+    log.error(`unknown mode: ${opts.mode} (use ready | launch | copy)`);
+    process.exitCode = 1;
+  }),
+);
 
 await program.parseAsync(process.argv);
