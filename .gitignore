@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.env
+config.yaml
+*.key
+*.keypair
+id.json
+wallet.json
+.DS_Store
+*.log
+.cursor/
