@@ -1,0 +1,21 @@
+# Copy to config.yaml and adjust. Env vars override these values.
+# Never commit config.yaml if it contains secrets or absolute key paths you care about.
+
+rpcUrl: https://api.mainnet-beta.solana.com
+walletKeyPath: ./wallet.json
+
+# Cap spend per trade (SOL)
+maxSolPerTrade: 0.05
+
+# Slippage in basis points (100 = 1%)
+slippageBps: 100
+
+# Default true — CLI refuses to broadcast txs while dry-run is on
+dryRun: true
+
+# Phase 2+ stubs (unused in phase 1)
+# launch:
+#   enabled: false
+# copyTrade:
+#   enabled: false
+#   wallets: []
