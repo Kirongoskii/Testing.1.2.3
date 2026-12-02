@@ -206,15 +206,14 @@ src/
   execution/
     types.ts               Shared SwapIntent / BuyExecutor / CopySignal
     buy.ts                 Dry-run + live encode/sign/send + risk gates
+    sell.ts                Jupiter sell + journal.recordSell
     pumpfun.ts             PDAs, curve decode, buy_exact_sol_in
+    raydium.ts             AMM v4 decode + live SOL vault liquidity
     jupiter.ts             Jupiter quote + swap tx build
     *.test.ts              Fixture / gate tests
   risk/
     gates.ts               O(1) risk / e-stop / liquidity helpers
     journal.ts             Daily spend / open positions / sell→loss
-  execution/
-    sell.ts                Jupiter sell + journal.recordSell
-    raydium.ts             AMM v4 decode + live SOL vault liquidity
   launch/
     programs.ts            Pump.fun / Raydium program IDs
     detect.ts              mock fixtures + RPC logs detector
