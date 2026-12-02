@@ -27,18 +27,19 @@ export interface JupiterSwapBuild {
 }
 
 /**
- * Fetch a Jupiter ExactIn quote: SOL → mint.
- * Used for Raydium / graduated Pump / unknown venues.
+ * Fetch a Jupiter ExactIn quote for arbitrary mint pair.
+ * Buy path: WSOL → token. Sell path: token → WSOL.
  */
 export async function fetchJupiterQuote(params: {
+  inputMint: string;
   outputMint: string;
-  amountLamports: bigint;
+  amountRaw: bigint;
   slippageBps: number;
 }): Promise<JupiterQuote> {
   const url = new URL(JUPITER_QUOTE_URL);
-  url.searchParams.set("inputMint", WSOL_MINT);
+  url.searchParams.set("inputMint", params.inputMint);
   url.searchParams.set("outputMint", params.outputMint);
-  url.searchParams.set("amount", params.amountLamports.toString());
+  url.searchParams.set("amount", params.amountRaw.toString());
   url.searchParams.set("slippageBps", String(Math.floor(params.slippageBps)));
   url.searchParams.set("restrictIntermediateTokens", "true");
 
@@ -131,8 +132,43 @@ export async function buildSignedJupiterBuy(params: {
 }> {
   void params.connection; // reserved for future sim / CU estimation
   const quote = await fetchJupiterQuote({
+    inputMint: WSOL_MINT,
     outputMint: params.outputMint,
-    amountLamports: params.amountLamports,
+    amountRaw: params.amountLamports,
+    slippageBps: params.slippageBps,
+  });
+  const built = await fetchJupiterSwapTransaction({
+    quote,
+    userPublicKey: params.payer.publicKey.toBase58(),
+  });
+  const signed = signJupiterSwapTransaction(
+    built.swapTransaction,
+    params.payer,
+  );
+  return {
+    rawTransaction: signed.rawTransaction,
+    quote,
+    lastValidBlockHeight: built.lastValidBlockHeight,
+  };
+}
+
+/** Quote → build → sign a token → SOL sell via Jupiter. */
+export async function buildSignedJupiterSell(params: {
+  connection: Connection;
+  payer: Keypair;
+  inputMint: string;
+  amountRaw: bigint;
+  slippageBps: number;
+}): Promise<{
+  rawTransaction: Buffer;
+  quote: JupiterQuote;
+  lastValidBlockHeight?: number;
+}> {
+  void params.connection;
+  const quote = await fetchJupiterQuote({
+    inputMint: params.inputMint,
+    outputMint: WSOL_MINT,
+    amountRaw: params.amountRaw,
     slippageBps: params.slippageBps,
   });
   const built = await fetchJupiterSwapTransaction({

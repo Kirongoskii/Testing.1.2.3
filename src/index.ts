@@ -5,6 +5,8 @@ import { checkReadiness, createConnection, formatReadiness } from "./rpc.js";
 import { log } from "./logger.js";
 import { createLaunchSniper } from "./modes/launch-sniper.js";
 import { createCopyTrader } from "./modes/copy-trade.js";
+import { createSellExecutor } from "./execution/sell.js";
+import { RiskJournal } from "./risk/journal.js";
 import type { CopySourceKind, LaunchSourceKind, SniperConfig } from "./types.js";
 
 interface CliOpts {
@@ -13,6 +15,8 @@ interface CliOpts {
   emergencyStop?: boolean;
   mode?: string;
   source?: string;
+  mint?: string;
+  amountRaw?: string;
 }
 
 function addSharedOptions(cmd: Command): Command {
@@ -107,6 +111,42 @@ async function runCopy(opts: CliOpts): Promise<void> {
   await trader.start(config);
 }
 
+async function runSell(opts: CliOpts): Promise<void> {
+  const config = await boot(opts, "ready");
+  if (!opts.mint) {
+    throw new Error("sell requires --mint <pubkey>");
+  }
+
+  if (!config.dryRun) {
+    log.warn(
+      "dry-run OFF — sell will broadcast via Jupiter and update daily-loss journal",
+    );
+  }
+
+  const connection = createConnection(config);
+  const journal = RiskJournal.fromConfig(config.risk);
+  const seller = createSellExecutor({ connection, config, journal });
+  const result = await seller.execute({
+    mint: opts.mint,
+    amountRaw: opts.amountRaw ? BigInt(opts.amountRaw) : undefined,
+    slippageBps: config.slippageBps,
+    dryRun: config.dryRun,
+  });
+
+  if (result.ok) {
+    log.info("sell result", {
+      detail: result.detail,
+      signature: result.signature,
+      proceedsSol: result.proceedsSol,
+      lossSol: result.lossSol,
+      dailyLossSol: result.dailyLossSol,
+    });
+  } else {
+    log.warn("sell result", { detail: result.detail });
+    process.exitCode = 1;
+  }
+}
+
 function wrap(action: (opts: CliOpts) => Promise<void>) {
   return async function (this: Command): Promise<void> {
     try {
@@ -156,6 +196,23 @@ addSharedOptions(
     ),
 ).action(wrap(runCopy));
 
+addSharedOptions(
+  program
+    .command("sell")
+    .description(
+      "Sell an open position (Jupiter token→SOL); auto-updates daily loss journal",
+    )
+    .requiredOption("--mint <pubkey>", "Token mint to sell")
+    .option(
+      "--amount-raw <u64>",
+      "Raw token amount (default: full ATA / journal tokenAmountRaw)",
+    ),
+).action(
+  wrap(async (opts) => {
+    await runSell(opts);
+  }),
+);
+
 // Default / legacy: `sniper --dry-run` or `sniper --mode launch`
 program.action(
   wrap(async (opts) => {
@@ -172,7 +229,11 @@ program.action(
       await runCopy(opts);
       return;
     }
-    log.error(`unknown mode: ${opts.mode} (use ready | launch | copy)`);
+    if (mode === "sell") {
+      await runSell(opts);
+      return;
+    }
+    log.error(`unknown mode: ${opts.mode} (use ready | launch | copy | sell)`);
     process.exitCode = 1;
   }),
 );

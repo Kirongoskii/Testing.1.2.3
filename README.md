@@ -143,10 +143,20 @@ npm run sniper -- launch --no-dry-run --emergency-stop --source logs
 
 | Venue | Path |
 | --- | --- |
-| `pumpfun` | Native `buy_exact_sol_in` on the bonding curve (creates user ATA if needed). Liquidity-gate failures do **not** fall back to Jupiter. Other encode failures may. |
-| `raydium` / `unknown` | Jupiter Swap API (`lite-api.jup.ag`) ExactIn SOL → mint |
+| `pumpfun` | Native `buy_exact_sol_in` on the bonding curve (creates user ATA if needed). Liquidity-gate failures do **not** fall back to Jupiter. Cashback coins skip native encode (`TODO(cashback)`) and try Jupiter. Token-2022 mint owner is handled for ATAs. |
+| `raydium` / `unknown` | Live AMM v4 SOL-vault reserve check when `meta.poolId` / `quoteVault` is present, then Jupiter ExactIn SOL → mint |
 
 Logs include mint, SOL spent (intent), expected/min tokens (Pump), Jupiter out amount, and the submitted signature, then confirmation. Successful buys update `risk.journalPath` (daily spend + open positions).
+
+### Sells → daily loss
+
+```bash
+npm run sniper -- sell --mint <TOKEN_MINT> --dry-run
+# live:
+npm run sniper -- sell --mint <TOKEN_MINT> --no-dry-run
+```
+
+Live sells use Jupiter (token → SOL), then `journal.recordSell` computes `lossSol = max(0, costBasis - proceeds)` and accrues `dailyLossSol` so the daily loss limit is enforced on later buys.
 
 ### Mainnet / private RPC (real SOL)
 
@@ -201,7 +211,10 @@ src/
     *.test.ts              Fixture / gate tests
   risk/
     gates.ts               O(1) risk / e-stop / liquidity helpers
-    journal.ts             Daily spend / open positions journal
+    journal.ts             Daily spend / open positions / sell→loss
+  execution/
+    sell.ts                Jupiter sell + journal.recordSell
+    raydium.ts             AMM v4 decode + live SOL vault liquidity
   launch/
     programs.ts            Pump.fun / Raydium program IDs
     detect.ts              mock fixtures + RPC logs detector

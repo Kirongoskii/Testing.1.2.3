@@ -97,6 +97,15 @@ export function createLaunchSniper(): LaunchSniper {
             symbol: candidate.symbol,
             liquiditySol: candidate.liquiditySol,
             slot: candidate.slot,
+            // Prefetch hints for Raydium live reserve gate (from detector).
+            poolId:
+              typeof candidate.raw?.poolId === "string"
+                ? candidate.raw.poolId
+                : undefined,
+            quoteVault:
+              typeof candidate.raw?.quoteVault === "string"
+                ? candidate.raw.quoteVault
+                : undefined,
           },
         };
 

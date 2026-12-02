@@ -5,10 +5,24 @@ import { log } from "../logger.js";
 
 export interface OpenPosition {
   mint: string;
+  /** Cost basis in SOL spent on the buy. */
   amountSol: number;
   signature: string;
   openedAt: number;
   source: string;
+  /** Optional raw token amount received (stringified u64) for sells. */
+  tokenAmountRaw?: string;
+  venue?: string;
+}
+
+export interface SellCloseResult {
+  closed: boolean;
+  mint: string;
+  costBasisSol: number;
+  proceedsSol: number;
+  /** Positive when proceeds < cost basis; 0 on break-even/profit. */
+  lossSol: number;
+  dailyLossSol: number;
 }
 
 export interface RiskJournalSnapshot {
@@ -81,12 +95,18 @@ export class RiskJournal {
     return this.snapshot.openPositions.some((p) => p.mint === mint);
   }
 
+  getOpenPosition(mint: string): OpenPosition | undefined {
+    return this.snapshot.openPositions.find((p) => p.mint === mint);
+  }
+
   /** Record a successful live buy. */
   recordBuy(params: {
     mint: string;
     amountSol: number;
     signature: string;
     source: string;
+    tokenAmountRaw?: string;
+    venue?: string;
     at?: number;
   }): void {
     this.rollDayIfNeeded(params.at);
@@ -99,13 +119,54 @@ export class RiskJournal {
       signature: params.signature,
       openedAt: at,
       source: params.source,
+      tokenAmountRaw: params.tokenAmountRaw,
+      venue: params.venue,
     });
     this.persist();
   }
 
   /**
+   * Close a position from a completed sell and auto-accrue daily loss.
+   * lossSol = max(0, costBasisSol - proceedsSol). Profits do not reduce dailyLoss.
+   */
+  recordSell(params: {
+    mint: string;
+    proceedsSol: number;
+    at?: number;
+  }): SellCloseResult {
+    this.rollDayIfNeeded(params.at);
+    const idx = this.state.openPositions.findIndex((p) => p.mint === params.mint);
+    if (idx < 0) {
+      return {
+        closed: false,
+        mint: params.mint,
+        costBasisSol: 0,
+        proceedsSol: params.proceedsSol,
+        lossSol: 0,
+        dailyLossSol: this.state.dailyLossSol,
+      };
+    }
+    const [pos] = this.state.openPositions.splice(idx, 1);
+    const costBasisSol = pos!.amountSol;
+    const proceedsSol = Math.max(0, params.proceedsSol);
+    const lossSol = Math.max(0, costBasisSol - proceedsSol);
+    if (lossSol > 0) {
+      this.state.dailyLossSol += lossSol;
+    }
+    this.persist();
+    return {
+      closed: true,
+      mint: params.mint,
+      costBasisSol,
+      proceedsSol,
+      lossSol,
+      dailyLossSol: this.state.dailyLossSol,
+    };
+  }
+
+  /**
    * Close a position and optionally record a loss (positive SOL lost).
-   * Used by sell hooks / manual ops; tests inject losses for the daily loss gate.
+   * Prefer `recordSell` when proceeds are known so loss is computed automatically.
    */
   closePosition(params: {
     mint: string;

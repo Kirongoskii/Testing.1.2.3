@@ -24,6 +24,7 @@ import {
   PUMP_GLOBAL_PDA,
 } from "./pumpfun.js";
 import { buildSignedJupiterBuy } from "./jupiter.js";
+import { evaluateRaydiumReserveGate } from "./raydium.js";
 import { RiskJournal } from "../risk/journal.js";
 import {
   evaluateFastRiskGates,
@@ -142,10 +143,13 @@ async function executePumpBuy(
       `pump curve quote mint ${curve.quoteMint.toBase58()} is not SOL-paired; native encode supports SOL only`,
     );
   }
+  // TODO(cashback/token-2022): cashback coins need extra remaining accounts on
+  // buy_exact_sol_in / buy_v2 that we do not yet assemble. Fail over to Jupiter
+  // rather than submitting a likely-to-fail native ix. Token-2022 mint owner is
+  // already handled via resolveTokenProgram + ATA program id.
   if (curve.isCashbackCoin) {
-    log.warn(
-      "cashback coin detected — buy_exact_sol_in may require extra remaining accounts; attempting standard encode",
-      { mint: intent.mint },
+    throw new Error(
+      "TODO(cashback): native Pump encode skips cashback coins — falling back to Jupiter",
     );
   }
 
@@ -218,6 +222,7 @@ async function executePumpBuy(
   return {
     ok: true,
     signature,
+    tokenAmountRaw: expectedTokens.toString(),
     detail: `live pump buy submitted: mint=${intent.mint} sol=${intent.amountSol} sig=${signature}`,
   };
 }
@@ -227,7 +232,20 @@ async function executeJupiterBuy(
   payer: Keypair,
   intent: SwapIntent,
   spendableLamports: bigint,
+  riskConfig: SniperConfig["risk"],
 ): Promise<BuyResult> {
+  // Live Raydium LP / reserve check (poolId or quoteVault in meta) before submit.
+  if (intent.venue === "raydium") {
+    const rayGate = await evaluateRaydiumReserveGate({
+      connection,
+      risk: riskConfig,
+      intent,
+    });
+    if (!rayGate.ok) {
+      throw new Error(`liquidity gate: ${rayGate.detail}`);
+    }
+  }
+
   log.info("LIVE jupiter buy — quoting", {
     mint: intent.mint,
     amountSol: intent.amountSol,
@@ -261,6 +279,7 @@ async function executeJupiterBuy(
   return {
     ok: true,
     signature,
+    tokenAmountRaw: built.quote.outAmount,
     detail: `live jupiter buy submitted: mint=${intent.mint} sol=${intent.amountSol} out≈${built.quote.outAmount} sig=${signature}`,
   };
 }
@@ -390,6 +409,7 @@ export function createBuyExecutor(deps: BuyExecutorDeps): BuyExecutor {
               payer,
               intent,
               spendableLamports,
+              config.risk,
             );
           }
         } else {
@@ -399,6 +419,7 @@ export function createBuyExecutor(deps: BuyExecutorDeps): BuyExecutor {
             payer,
             intent,
             spendableLamports,
+            config.risk,
           );
         }
 
@@ -408,6 +429,8 @@ export function createBuyExecutor(deps: BuyExecutorDeps): BuyExecutor {
             amountSol: intent.amountSol,
             signature: result.signature,
             source: intent.source,
+            tokenAmountRaw: result.tokenAmountRaw,
+            venue: intent.venue,
           });
         }
         return result;

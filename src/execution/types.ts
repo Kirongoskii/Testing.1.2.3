@@ -64,6 +64,8 @@ export interface BuyResult {
   signature?: string;
   /** Dry-run or refusal reason. */
   detail: string;
+  /** Raw token amount out when known (for journal / later sells). */
+  tokenAmountRaw?: string;
 }
 
 /**
