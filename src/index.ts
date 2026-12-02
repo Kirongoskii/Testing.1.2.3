@@ -10,6 +10,7 @@ import type { CopySourceKind, LaunchSourceKind, SniperConfig } from "./types.js"
 interface CliOpts {
   config: string;
   dryRun: boolean;
+  emergencyStop?: boolean;
   mode?: string;
   source?: string;
 }
@@ -23,6 +24,10 @@ function addSharedOptions(cmd: Command): Command {
     .option(
       "--no-dry-run",
       "Allow live trading (encode/sign/send; requires wallet key + SOL)",
+    )
+    .option(
+      "--emergency-stop",
+      "Block all live submits immediately (also: EMERGENCY_STOP=1 or touch EMERGENCY_STOP file)",
     );
 }
 
@@ -36,6 +41,7 @@ async function boot(
   const config = loadConfig({
     configPath: opts.config,
     dryRunOverride: opts.dryRun,
+    emergencyStopOverride: opts.emergencyStop === true ? true : undefined,
     launchSourceOverride:
       mode === "launch" ? (sourceOverride as LaunchSourceKind | undefined) : undefined,
     copySourceOverride:
@@ -48,6 +54,13 @@ async function boot(
     maxSolPerTrade: config.maxSolPerTrade,
     slippageBps: config.slippageBps,
     dryRun: config.dryRun,
+    risk: {
+      dailySolCap: config.risk.dailySolCap,
+      maxOpenPositions: config.risk.maxOpenPositions,
+      minLiquiditySol: config.risk.minLiquiditySol,
+      dailyLossLimitSol: config.risk.dailyLossLimitSol,
+      emergencyStop: config.risk.emergencyStop,
+    },
   });
 
   const connection = createConnection(config);

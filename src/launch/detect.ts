@@ -105,7 +105,7 @@ function buildFixtures(venues: LaunchVenueConfig[]): LaunchCandidate[] {
       symbol: "FPUMP",
       venue: "pumpfun",
       signature: "fixture-pump-0",
-      liquiditySol: 2.5,
+      liquiditySol: 25,
       raw: { mintAuthority: null, freezeAuthority: null, fixture: true },
     },
     {
@@ -114,7 +114,7 @@ function buildFixtures(venues: LaunchVenueConfig[]): LaunchCandidate[] {
       symbol: "FRAY",
       venue: "raydium",
       signature: "fixture-ray-0",
-      liquiditySol: 10,
+      liquiditySol: 30,
       raw: { mintAuthority: null, freezeAuthority: null, fixture: true },
     },
     {

@@ -105,18 +105,48 @@ Live mode **builds, signs, and broadcasts** swaps when all gates pass:
 
 1. `--no-dry-run` (or `dryRun: false` / `DRY_RUN=false`)
 2. Readable wallet key at `walletKeyPath` (solana-keygen JSON byte array)
-3. `amountSol` within `maxSolPerTrade` (and copy caps)
+3. Fast risk gates (below) + `amountSol` within `maxSolPerTrade`
 4. Wallet SOL balance ≥ spend + ~0.01 SOL headroom (ATA rent / fees)
 5. Valid mint pubkey (mock fixture mints are refused)
+
+### Risk gates (defaults)
+
+| Gate | Default | Hot path |
+| --- | --- | --- |
+| `maxSolPerTrade` | 0.05 SOL | O(1) |
+| `risk.dailySolCap` | 0.25 SOL / UTC day | O(1) journal counter |
+| `risk.maxOpenPositions` | 3 | O(1) counter |
+| `risk.minLiquiditySol` | 20 SOL | O(1) from `intent.meta.liquiditySol` (prefetched at detect/filter) |
+| `risk.dailyLossLimitSol` | 0.10 SOL | O(1) journal counter |
+| Duplicate mint | `duplicateBuyWindowMs` 24h (0 = forever) | O(1) map / open-position scan |
+| LP / reserve collapse | `liquidityCollapseBps` 5000 (50%) | Pump: reuse bonding-curve `getAccountInfo` already fetched for encode — **no extra RPC** |
+| Emergency stop | off | O(1): `risk.emergencyStop`, `EMERGENCY_STOP=1`, `--emergency-stop`, or `touch ./EMERGENCY_STOP` |
+
+**RPC that stays async / prefetched (not on the sync gate path):**
+
+- Wallet `getBalance` before send
+- Pump global / bonding-curve / mint `getAccountInfo` during encode (collapse check piggybacks here)
+- Launch filter mint/freeze authority lookups
+- Jupiter quote HTTP for Raydium / unknown venues
+
+Arm emergency stop without restarting:
+
+```bash
+touch EMERGENCY_STOP
+# or
+EMERGENCY_STOP=1 npm run sniper -- launch --no-dry-run --source logs
+# or
+npm run sniper -- launch --no-dry-run --emergency-stop --source logs
+```
 
 ### Venue routing
 
 | Venue | Path |
 | --- | --- |
-| `pumpfun` | Native `buy_exact_sol_in` on the bonding curve (creates user ATA if needed). If the curve is missing/complete or encode fails → Jupiter fallback. |
+| `pumpfun` | Native `buy_exact_sol_in` on the bonding curve (creates user ATA if needed). Liquidity-gate failures do **not** fall back to Jupiter. Other encode failures may. |
 | `raydium` / `unknown` | Jupiter Swap API (`lite-api.jup.ag`) ExactIn SOL → mint |
 
-Logs include mint, SOL spent (intent), expected/min tokens (Pump), Jupiter out amount, and the submitted signature, then confirmation.
+Logs include mint, SOL spent (intent), expected/min tokens (Pump), Jupiter out amount, and the submitted signature, then confirmation. Successful buys update `risk.journalPath` (daily spend + open positions).
 
 ### Mainnet / private RPC (real SOL)
 
@@ -146,7 +176,7 @@ Pump.fun program state and Jupiter mainnet routes are **mainnet-oriented**. Devn
 
 ## Tests
 
-Unit/fixture tests cover encode math, PDAs, instruction bytes, wallet load, and live safety gates — no SOL is spent:
+Unit/fixture tests cover encode math, PDAs, instruction bytes, wallet load, risk gates (cap/dup/LP/e-stop), and live safety gates — no SOL is spent:
 
 ```bash
 npm test
@@ -165,10 +195,13 @@ src/
   types.ts                 Config + mode interfaces
   execution/
     types.ts               Shared SwapIntent / BuyExecutor / CopySignal
-    buy.ts                 Dry-run + live encode/sign/send
+    buy.ts                 Dry-run + live encode/sign/send + risk gates
     pumpfun.ts             PDAs, curve decode, buy_exact_sol_in
     jupiter.ts             Jupiter quote + swap tx build
     *.test.ts              Fixture / gate tests
+  risk/
+    gates.ts               O(1) risk / e-stop / liquidity helpers
+    journal.ts             Daily spend / open positions journal
   launch/
     programs.ts            Pump.fun / Raydium program IDs
     detect.ts              mock fixtures + RPC logs detector

@@ -24,14 +24,19 @@ import {
   PUMP_GLOBAL_PDA,
 } from "./pumpfun.js";
 import { buildSignedJupiterBuy } from "./jupiter.js";
-
-const LAMPORTS_PER_SOL_BI = BigInt(LAMPORTS_PER_SOL);
+import { RiskJournal } from "../risk/journal.js";
+import {
+  evaluateFastRiskGates,
+  evaluatePumpReserveGate,
+} from "../risk/gates.js";
 
 export interface BuyExecutorDeps {
   connection: Connection;
   config: SniperConfig;
   /** Optional override for tests (avoids reading a key file). */
   keypair?: Keypair;
+  /** Optional shared journal (tests / multi-mode). */
+  journal?: RiskJournal;
 }
 
 function solToLamports(amountSol: number): bigint {
@@ -90,10 +95,12 @@ async function executePumpBuy(
   payer: Keypair,
   intent: SwapIntent,
   spendableLamports: bigint,
+  riskConfig: SniperConfig["risk"],
 ): Promise<BuyResult> {
   const mint = new PublicKey(intent.mint);
   const curvePk = bondingCurvePda(mint);
 
+  // Prefetched RPC for encode — also feeds liquidity-collapse gate (no extra round-trip).
   const [globalInfo, curveInfo, mintInfo] = await Promise.all([
     connection.getAccountInfo(PUMP_GLOBAL_PDA, "confirmed"),
     connection.getAccountInfo(curvePk, "confirmed"),
@@ -114,6 +121,16 @@ async function executePumpBuy(
 
   const global = decodePumpGlobal(Buffer.from(globalInfo.data));
   const curve = decodeBondingCurve(Buffer.from(curveInfo.data));
+
+  const reserveGate = evaluatePumpReserveGate({
+    risk: riskConfig,
+    intent,
+    realQuoteReservesLamports: curve.realQuoteReserves,
+    complete: curve.complete,
+  });
+  if (!reserveGate.ok) {
+    throw new Error(`liquidity gate: ${reserveGate.detail}`);
+  }
 
   if (curve.complete) {
     throw new Error(
@@ -256,6 +273,7 @@ async function executeJupiterBuy(
  */
 export function createBuyExecutor(deps: BuyExecutorDeps): BuyExecutor {
   const { connection, config } = deps;
+  const journal = deps.journal ?? RiskJournal.fromConfig(config.risk);
 
   return {
     async execute(intent: SwapIntent): Promise<BuyResult> {
@@ -275,16 +293,22 @@ export function createBuyExecutor(deps: BuyExecutorDeps): BuyExecutor {
         };
       }
 
-      // --- Live gates ---
-      if (!(intent.amountSol > 0)) {
-        return { ok: false, detail: `live buy refused: amountSol must be > 0` };
+      // --- Live fast risk gates (O(1) / cached; no RPC) ---
+      const fast = evaluateFastRiskGates({
+        risk: config.risk,
+        journal,
+        intent,
+        maxSolPerTrade: config.maxSolPerTrade,
+      });
+      if (!fast.ok) {
+        log.warn("LIVE buy refused — risk gate", {
+          code: fast.code,
+          detail: fast.detail,
+          mint: intent.mint,
+        });
+        return { ok: false, detail: `live buy refused: ${fast.detail}` };
       }
-      if (intent.amountSol > config.maxSolPerTrade + 1e-12) {
-        return {
-          ok: false,
-          detail: `live buy refused: amountSol ${intent.amountSol} exceeds maxSolPerTrade ${config.maxSolPerTrade}`,
-        };
-      }
+
       if (!(intent.slippageBps >= 0)) {
         return {
           ok: false,
@@ -315,6 +339,7 @@ export function createBuyExecutor(deps: BuyExecutorDeps): BuyExecutor {
         };
       }
 
+      // Async RPC: wallet balance (required before send; not cacheable across wallets).
       const balance = await connection.getBalance(payer.publicKey, "confirmed");
       // Leave headroom for ATA rent + fees (~0.01 SOL).
       const headroom = 10_000_000;
@@ -331,40 +356,61 @@ export function createBuyExecutor(deps: BuyExecutorDeps): BuyExecutor {
         amountSol: intent.amountSol,
         venue: intent.venue,
         source: intent.source,
+        dailySpentSol: journal.dailySpentSol,
+        openPositions: journal.openPositionCount,
       });
 
       try {
+        let result: BuyResult;
         if (intent.venue === "pumpfun") {
           try {
-            return await executePumpBuy(
+            result = await executePumpBuy(
               connection,
               payer,
               intent,
               spendableLamports,
+              config.risk,
             );
           } catch (pumpErr) {
             const pumpDetail =
               pumpErr instanceof Error ? pumpErr.message : String(pumpErr);
+            // Liquidity / LP-pull aborts must not fall through to Jupiter.
+            if (
+              pumpDetail.includes("liquidity gate:") ||
+              pumpDetail.includes("liquidity collapsed")
+            ) {
+              throw pumpErr;
+            }
             log.warn("pump encode/submit failed — trying Jupiter fallback", {
               mint: intent.mint,
               detail: pumpDetail,
             });
-            return await executeJupiterBuy(
+            result = await executeJupiterBuy(
               connection,
               payer,
               intent,
               spendableLamports,
             );
           }
+        } else {
+          // Raydium + unknown (incl. Jupiter-routed copy signals): Jupiter swap.
+          result = await executeJupiterBuy(
+            connection,
+            payer,
+            intent,
+            spendableLamports,
+          );
         }
 
-        // Raydium + unknown (incl. Jupiter-routed copy signals): Jupiter swap.
-        return await executeJupiterBuy(
-          connection,
-          payer,
-          intent,
-          spendableLamports,
-        );
+        if (result.ok && result.signature) {
+          journal.recordBuy({
+            mint: intent.mint,
+            amountSol: intent.amountSol,
+            signature: result.signature,
+            source: intent.source,
+          });
+        }
+        return result;
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
         log.error("LIVE buy failed", {

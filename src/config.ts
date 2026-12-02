@@ -12,17 +12,33 @@ import type {
   LaunchSourceConfig,
   LaunchSourceKind,
   LaunchVenueConfig,
+  RiskConfig,
   SniperConfig,
 } from "./types.js";
 
 const DEFAULT_FILTERS: LaunchFiltersConfig = {
   requireNoMintAuthority: true,
   requireNoFreezeAuthority: true,
-  minLiquiditySol: 0,
+  minLiquiditySol: 20,
   allowUnknownLiquidity: true,
   allowUnknownAuthorities: true,
   maxNameLength: 32,
   blockNameKeywords: ["rug", "scam"],
+};
+
+const DEFAULT_RISK: RiskConfig = {
+  dailySolCap: 0.25,
+  maxOpenPositions: 3,
+  minLiquiditySol: 20,
+  allowUnknownLiquidity: true,
+  dailyLossLimitSol: 0.1,
+  /** 24h duplicate window for the same mint. */
+  duplicateBuyWindowMs: 24 * 60 * 60 * 1000,
+  /** 50% drop vs signal baseline → abort. */
+  liquidityCollapseBps: 5_000,
+  emergencyStop: false,
+  emergencyStopPath: "./EMERGENCY_STOP",
+  journalPath: "./data/risk-journal.json",
 };
 
 const DEFAULT_SOURCE: LaunchSourceConfig = {
@@ -67,6 +83,7 @@ const DEFAULTS: SniperConfig = {
   maxSolPerTrade: 0.05,
   slippageBps: 100,
   dryRun: true,
+  risk: { ...DEFAULT_RISK },
   launch: DEFAULT_LAUNCH,
   copyTrade: DEFAULT_COPY,
 };
@@ -124,6 +141,52 @@ function parseConfirmCommitment(
     return value;
   }
   return fallback;
+}
+
+function cloneRisk(base: RiskConfig): RiskConfig {
+  return { ...base };
+}
+
+function parseRisk(raw: Record<string, unknown> | null, base: RiskConfig): RiskConfig {
+  if (!raw) return cloneRisk(base);
+  return {
+    dailySolCap:
+      typeof raw.dailySolCap === "number" ? raw.dailySolCap : base.dailySolCap,
+    maxOpenPositions:
+      typeof raw.maxOpenPositions === "number"
+        ? raw.maxOpenPositions
+        : base.maxOpenPositions,
+    minLiquiditySol:
+      typeof raw.minLiquiditySol === "number"
+        ? raw.minLiquiditySol
+        : base.minLiquiditySol,
+    allowUnknownLiquidity:
+      typeof raw.allowUnknownLiquidity === "boolean"
+        ? raw.allowUnknownLiquidity
+        : base.allowUnknownLiquidity,
+    dailyLossLimitSol:
+      typeof raw.dailyLossLimitSol === "number"
+        ? raw.dailyLossLimitSol
+        : base.dailyLossLimitSol,
+    duplicateBuyWindowMs:
+      typeof raw.duplicateBuyWindowMs === "number"
+        ? raw.duplicateBuyWindowMs
+        : base.duplicateBuyWindowMs,
+    liquidityCollapseBps:
+      typeof raw.liquidityCollapseBps === "number"
+        ? raw.liquidityCollapseBps
+        : base.liquidityCollapseBps,
+    emergencyStop:
+      typeof raw.emergencyStop === "boolean"
+        ? raw.emergencyStop
+        : base.emergencyStop,
+    emergencyStopPath:
+      typeof raw.emergencyStopPath === "string"
+        ? raw.emergencyStopPath
+        : base.emergencyStopPath,
+    journalPath:
+      typeof raw.journalPath === "string" ? raw.journalPath : base.journalPath,
+  };
 }
 
 function parseFilters(
@@ -280,6 +343,9 @@ function fromYamlFile(path: string): Partial<SniperConfig> {
   if (typeof data.maxSolPerTrade === "number") out.maxSolPerTrade = data.maxSolPerTrade;
   if (typeof data.slippageBps === "number") out.slippageBps = data.slippageBps;
   if (typeof data.dryRun === "boolean") out.dryRun = data.dryRun;
+  if (data.risk !== undefined) {
+    out.risk = parseRisk(asRecord(data.risk), DEFAULT_RISK);
+  }
   if (data.launch !== undefined) {
     out.launch = parseLaunch(asRecord(data.launch), DEFAULT_LAUNCH);
   }
@@ -301,6 +367,58 @@ function fromEnv(): Partial<SniperConfig> {
   }
   if (process.env.DRY_RUN !== undefined) {
     out.dryRun = parseBool(process.env.DRY_RUN, DEFAULTS.dryRun);
+  }
+
+  const riskPatch: Record<string, unknown> = {};
+  if (process.env.DAILY_SOL_CAP !== undefined) {
+    riskPatch.dailySolCap = parseNumber(
+      process.env.DAILY_SOL_CAP,
+      DEFAULT_RISK.dailySolCap,
+    );
+  }
+  if (process.env.MAX_OPEN_POSITIONS !== undefined) {
+    riskPatch.maxOpenPositions = parseNumber(
+      process.env.MAX_OPEN_POSITIONS,
+      DEFAULT_RISK.maxOpenPositions,
+    );
+  }
+  if (process.env.MIN_LIQUIDITY_SOL !== undefined) {
+    riskPatch.minLiquiditySol = parseNumber(
+      process.env.MIN_LIQUIDITY_SOL,
+      DEFAULT_RISK.minLiquiditySol,
+    );
+  }
+  if (process.env.DAILY_LOSS_LIMIT_SOL !== undefined) {
+    riskPatch.dailyLossLimitSol = parseNumber(
+      process.env.DAILY_LOSS_LIMIT_SOL,
+      DEFAULT_RISK.dailyLossLimitSol,
+    );
+  }
+  if (process.env.DUPLICATE_BUY_WINDOW_MS !== undefined) {
+    riskPatch.duplicateBuyWindowMs = parseNumber(
+      process.env.DUPLICATE_BUY_WINDOW_MS,
+      DEFAULT_RISK.duplicateBuyWindowMs,
+    );
+  }
+  if (process.env.LIQUIDITY_COLLAPSE_BPS !== undefined) {
+    riskPatch.liquidityCollapseBps = parseNumber(
+      process.env.LIQUIDITY_COLLAPSE_BPS,
+      DEFAULT_RISK.liquidityCollapseBps,
+    );
+  }
+  if (process.env.EMERGENCY_STOP !== undefined) {
+    // Presence of truthy EMERGENCY_STOP arms the flag; file path still checked separately.
+    riskPatch.emergencyStop = parseBool(process.env.EMERGENCY_STOP, false);
+  }
+  if (process.env.EMERGENCY_STOP_PATH) {
+    riskPatch.emergencyStopPath = process.env.EMERGENCY_STOP_PATH;
+  }
+  if (process.env.RISK_JOURNAL_PATH) {
+    riskPatch.journalPath = process.env.RISK_JOURNAL_PATH;
+  }
+  if (Object.keys(riskPatch).length > 0) {
+    // Partial patch only — loadConfig merges onto YAML via parseRisk.
+    out.risk = riskPatch as unknown as RiskConfig;
   }
 
   const launchPatch: Record<string, unknown> = {};
@@ -366,6 +484,8 @@ export interface LoadConfigOptions {
   configPath?: string;
   /** CLI --dry-run / --no-dry-run override (highest priority). */
   dryRunOverride?: boolean;
+  /** CLI --emergency-stop forces risk.emergencyStop. */
+  emergencyStopOverride?: boolean;
   /** CLI --source mock|logs override for launch mode. */
   launchSourceOverride?: LaunchSourceKind;
   /** CLI --source mock|logs override for copy mode. */
@@ -423,16 +543,27 @@ export function loadConfig(options: LoadConfigOptions = {}): SniperConfig {
       )
     : copyFromYaml;
 
+  const riskBase = parseRisk(null, DEFAULT_RISK);
+  const riskFromYaml = yaml.risk ?? riskBase;
+  const riskFromEnv = env.risk
+    ? parseRisk(env.risk as unknown as Record<string, unknown>, riskFromYaml)
+    : riskFromYaml;
+
   const merged: SniperConfig = {
     ...DEFAULTS,
     ...yaml,
     ...env,
+    risk: riskFromEnv,
     launch: launchFromEnv,
     copyTrade: copyFromEnv,
   };
 
   if (options.dryRunOverride !== undefined) {
     merged.dryRun = options.dryRunOverride;
+  }
+
+  if (options.emergencyStopOverride === true) {
+    merged.risk = { ...merged.risk, emergencyStop: true };
   }
 
   if (options.launchSourceOverride) {
@@ -501,6 +632,34 @@ export function loadConfig(options: LoadConfigOptions = {}): SniperConfig {
   if (!(merged.copyTrade.source.mockIntervalMs > 0)) {
     throw new Error(
       `copyTrade.source.mockIntervalMs must be > 0 (got ${merged.copyTrade.source.mockIntervalMs})`,
+    );
+  }
+  if (!(merged.risk.dailySolCap > 0)) {
+    throw new Error(`risk.dailySolCap must be > 0 (got ${merged.risk.dailySolCap})`);
+  }
+  if (!(merged.risk.maxOpenPositions > 0)) {
+    throw new Error(
+      `risk.maxOpenPositions must be > 0 (got ${merged.risk.maxOpenPositions})`,
+    );
+  }
+  if (!(merged.risk.minLiquiditySol >= 0)) {
+    throw new Error(
+      `risk.minLiquiditySol must be >= 0 (got ${merged.risk.minLiquiditySol})`,
+    );
+  }
+  if (!(merged.risk.dailyLossLimitSol >= 0)) {
+    throw new Error(
+      `risk.dailyLossLimitSol must be >= 0 (got ${merged.risk.dailyLossLimitSol})`,
+    );
+  }
+  if (!(merged.risk.duplicateBuyWindowMs >= 0)) {
+    throw new Error(
+      `risk.duplicateBuyWindowMs must be >= 0 (got ${merged.risk.duplicateBuyWindowMs})`,
+    );
+  }
+  if (!(merged.risk.liquidityCollapseBps >= 0)) {
+    throw new Error(
+      `risk.liquidityCollapseBps must be >= 0 (got ${merged.risk.liquidityCollapseBps})`,
     );
   }
 

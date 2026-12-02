@@ -12,6 +12,18 @@ function baseConfig(overrides: Partial<SniperConfig> = {}): SniperConfig {
     maxSolPerTrade: 0.05,
     slippageBps: 100,
     dryRun: true,
+    risk: {
+      dailySolCap: 0.25,
+      maxOpenPositions: 3,
+      minLiquiditySol: 20,
+      allowUnknownLiquidity: true,
+      dailyLossLimitSol: 0.1,
+      duplicateBuyWindowMs: 86_400_000,
+      liquidityCollapseBps: 5_000,
+      emergencyStop: false,
+      emergencyStopPath: "./EMERGENCY_STOP",
+      journalPath: "",
+    },
     launch: {
       source: {
         kind: "mock",
@@ -22,7 +34,7 @@ function baseConfig(overrides: Partial<SniperConfig> = {}): SniperConfig {
       filters: {
         requireNoMintAuthority: true,
         requireNoFreezeAuthority: true,
-        minLiquiditySol: 0,
+        minLiquiditySol: 20,
         allowUnknownLiquidity: true,
         allowUnknownAuthorities: true,
         maxNameLength: 32,
@@ -136,8 +148,38 @@ describe("createBuyExecutor live gates", () => {
       venue: "raydium",
       triggerSignature: "x",
       dryRun: false,
+      meta: { liquiditySol: 50 },
     });
     assert.equal(result.ok, false);
     assert.match(result.detail, /exceeds maxSolPerTrade/);
+  });
+
+  it("refuses when emergency stop is armed", async () => {
+    const connection = new Connection("https://api.mainnet-beta.solana.com");
+    const executor = createBuyExecutor({
+      connection,
+      config: baseConfig({
+        dryRun: false,
+        risk: {
+          ...baseConfig().risk,
+          emergencyStop: true,
+          journalPath: "",
+        },
+      }),
+      keypair: Keypair.generate(),
+    });
+
+    const result = await executor.execute({
+      source: "launch",
+      mint: Keypair.generate().publicKey.toBase58(),
+      amountSol: 0.01,
+      slippageBps: 50,
+      venue: "pumpfun",
+      triggerSignature: "x",
+      dryRun: false,
+      meta: { liquiditySol: 50 },
+    });
+    assert.equal(result.ok, false);
+    assert.match(result.detail, /emergency stop/i);
   });
 });
