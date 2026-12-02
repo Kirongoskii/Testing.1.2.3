@@ -1,7 +1,7 @@
 /**
  * Shared swap / buy execution types.
- * Launch sniping and (later) copy-trading both produce SwapIntent
- * and hand it to a BuyExecutor — keep encoding details behind this boundary.
+ * Launch sniping and copy-trading both produce SwapIntent and hand it to a
+ * BuyExecutor — keep venue encode/sign/send details behind this boundary.
  */
 
 /** Where a buy signal originated. */
@@ -64,6 +64,8 @@ export interface BuyResult {
   signature?: string;
   /** Dry-run or refusal reason. */
   detail: string;
+  /** Raw token amount out when known (for journal / later sells). */
+  tokenAmountRaw?: string;
 }
 
 /**

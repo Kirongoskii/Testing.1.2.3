@@ -10,8 +10,10 @@ import { log } from "../logger.js";
 import {
   programIdsForVenues,
   venueForProgram,
+  RAYDIUM_AMM_V4_PROGRAM_ID,
   type LaunchVenue,
 } from "./programs.js";
+import { fetchRaydiumAmmV4LiquiditySol } from "../execution/raydium.js";
 
 export type LaunchHandler = (candidate: LaunchCandidate) => void | Promise<void>;
 
@@ -105,7 +107,7 @@ function buildFixtures(venues: LaunchVenueConfig[]): LaunchCandidate[] {
       symbol: "FPUMP",
       venue: "pumpfun",
       signature: "fixture-pump-0",
-      liquiditySol: 2.5,
+      liquiditySol: 25,
       raw: { mintAuthority: null, freezeAuthority: null, fixture: true },
     },
     {
@@ -114,8 +116,14 @@ function buildFixtures(venues: LaunchVenueConfig[]): LaunchCandidate[] {
       symbol: "FRAY",
       venue: "raydium",
       signature: "fixture-ray-0",
-      liquiditySol: 10,
-      raw: { mintAuthority: null, freezeAuthority: null, fixture: true },
+      liquiditySol: 30,
+      raw: {
+        mintAuthority: null,
+        freezeAuthority: null,
+        fixture: true,
+        // Placeholder pool id for meta wiring demos (live gate needs a real AMM account).
+        poolId: "RaydiumPoolFixture1111111111111111111111111",
+      },
     },
     {
       mint: "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
@@ -230,16 +238,19 @@ function createLogsDetector(
       if (first !== undefined) seen.delete(first);
     }
 
-    const mint = await extractMint(connection, sig, programId);
+    const extracted = await extractLaunchAccounts(connection, sig, programId);
     const candidate: LaunchCandidate = {
-      mint: mint ?? `unknown-${sig.slice(0, 8)}`,
+      mint: extracted.mint ?? `unknown-${sig.slice(0, 8)}`,
       venue: venue === "unknown" ? "unknown" : venue,
       signature: sig,
       slot: ctx.slot,
+      liquiditySol: extracted.liquiditySol,
       raw: {
         programId: programId.toBase58(),
         logPreview: logs.logs.slice(0, 8),
-        mintResolved: Boolean(mint),
+        mintResolved: Boolean(extracted.mint),
+        poolId: extracted.poolId,
+        quoteVault: extracted.quoteVault,
       },
     };
 
@@ -273,25 +284,35 @@ function isCreateLike(lines: string[], venue: string): boolean {
   return joined.includes("instruction: create");
 }
 
+interface ExtractedLaunchAccounts {
+  mint: string | null;
+  /** Raydium AMM account id when detectable (for live reserve gates). */
+  poolId?: string;
+  quoteVault?: string;
+  liquiditySol?: number;
+}
+
 /**
- * Best-effort mint extraction without IDL: look at parsed tx for a newly
- * referenced token mint near the launch program. Falls back to null.
+ * Best-effort mint (+ Raydium pool) extraction without IDL.
+ * Prefetches Raydium SOL vault liquidity when the AMM account is identifiable.
  */
-async function extractMint(
+async function extractLaunchAccounts(
   connection: Connection,
   signature: string,
   programId: PublicKey,
-): Promise<string | null> {
+): Promise<ExtractedLaunchAccounts> {
   try {
     const tx = await connection.getParsedTransaction(signature, {
       maxSupportedTransactionVersion: 0,
       commitment: "confirmed",
     });
-    if (!tx) return null;
+    if (!tx) return { mint: null };
 
     const accountKeys = tx.transaction.message.accountKeys.map((k) =>
       typeof k === "string" ? k : k.pubkey.toBase58(),
     );
+
+    let mint: string | null = null;
 
     // Prefer mints appearing in token-program initializeMint / initializeMint2
     for (const ix of tx.transaction.message.instructions) {
@@ -301,49 +322,84 @@ async function extractMint(
           (parsed.type === "initializeMint" || parsed.type === "initializeMint2") &&
           parsed.info?.mint
         ) {
-          return parsed.info.mint;
+          mint = parsed.info.mint;
+          break;
         }
       }
     }
 
     // Inner instructions (common for Pump.fun CPI)
-    for (const group of tx.meta?.innerInstructions ?? []) {
-      for (const ix of group.instructions) {
-        if ("parsed" in ix && ix.parsed && typeof ix.parsed === "object") {
-          const parsed = ix.parsed as { type?: string; info?: { mint?: string } };
-          if (
-            (parsed.type === "initializeMint" ||
-              parsed.type === "initializeMint2") &&
-            parsed.info?.mint
-          ) {
-            return parsed.info.mint;
+    if (!mint) {
+      for (const group of tx.meta?.innerInstructions ?? []) {
+        for (const ix of group.instructions) {
+          if ("parsed" in ix && ix.parsed && typeof ix.parsed === "object") {
+            const parsed = ix.parsed as { type?: string; info?: { mint?: string } };
+            if (
+              (parsed.type === "initializeMint" ||
+                parsed.type === "initializeMint2") &&
+              parsed.info?.mint
+            ) {
+              mint = parsed.info.mint;
+              break;
+            }
           }
         }
+        if (mint) break;
       }
     }
 
     // Last resort: first non-program, non-system account key after the program
-    const programStr = programId.toBase58();
-    const skip = new Set([
-      programStr,
-      "11111111111111111111111111111111",
-      "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
-      "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
-      "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
-      "ComputeBudget111111111111111111111111111111",
-      "SysvarRent111111111111111111111111111111111",
-    ]);
-    for (const key of accountKeys) {
-      if (!skip.has(key) && key.length >= 32) {
-        return key;
+    if (!mint) {
+      const programStr = programId.toBase58();
+      const skip = new Set([
+        programStr,
+        "11111111111111111111111111111111",
+        "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+        "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+        "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
+        "ComputeBudget111111111111111111111111111111",
+        "SysvarRent111111111111111111111111111111111",
+      ]);
+      for (const key of accountKeys) {
+        if (!skip.has(key) && key.length >= 32) {
+          mint = key;
+          break;
+        }
       }
     }
-    return null;
+
+    const out: ExtractedLaunchAccounts = { mint };
+
+    // Raydium AMM v4: probe a few tx accounts for a valid pool state and prefetch SOL vault liquidity.
+    if (programId.equals(RAYDIUM_AMM_V4_PROGRAM_ID)) {
+      const candidates = accountKeys
+        .filter((k) => k !== programId.toBase58())
+        .slice(0, 6);
+      for (const key of candidates) {
+        try {
+          const sample = await fetchRaydiumAmmV4LiquiditySol(
+            connection,
+            new PublicKey(key),
+          );
+          out.poolId = key;
+          out.quoteVault = sample.solVault.toBase58();
+          out.liquiditySol = sample.liquiditySol;
+          break;
+        } catch {
+          // not an AMM v4 pool account — keep scanning
+        }
+      }
+      if (!out.poolId && candidates[0]) {
+        out.poolId = candidates[0];
+      }
+    }
+
+    return out;
   } catch (err) {
-    log.debug("mint extract failed", {
+    log.debug("launch account extract failed", {
       signature,
       detail: err instanceof Error ? err.message : String(err),
     });
-    return null;
+    return { mint: null };
   }
 }

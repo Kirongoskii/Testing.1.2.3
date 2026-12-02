@@ -18,7 +18,7 @@ export function createLaunchSniper(): LaunchSniper {
     async start(config: SniperConfig): Promise<void> {
       const connection = createConnection(config);
       const detector = createLaunchDetector(connection, config.launch.source);
-      const executor = createBuyExecutor();
+      const executor = createBuyExecutor({ connection, config });
       detectorStop = () => detector.stop();
 
       log.info("launch-sniper starting", {
@@ -37,7 +37,7 @@ export function createLaunchSniper(): LaunchSniper {
 
       if (!config.dryRun) {
         log.warn(
-          "live mode enabled — buys still refuse until swap encoding is implemented; detection/filters will run",
+          "live mode enabled — buys will encode/sign/send (Pump.fun buy_exact_sol_in or Jupiter); ensure wallet has SOL",
         );
       }
 
@@ -97,6 +97,15 @@ export function createLaunchSniper(): LaunchSniper {
             symbol: candidate.symbol,
             liquiditySol: candidate.liquiditySol,
             slot: candidate.slot,
+            // Prefetch hints for Raydium live reserve gate (from detector).
+            poolId:
+              typeof candidate.raw?.poolId === "string"
+                ? candidate.raw.poolId
+                : undefined,
+            quoteVault:
+              typeof candidate.raw?.quoteVault === "string"
+                ? candidate.raw.quoteVault
+                : undefined,
           },
         };
 

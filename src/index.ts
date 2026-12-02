@@ -5,13 +5,18 @@ import { checkReadiness, createConnection, formatReadiness } from "./rpc.js";
 import { log } from "./logger.js";
 import { createLaunchSniper } from "./modes/launch-sniper.js";
 import { createCopyTrader } from "./modes/copy-trade.js";
+import { createSellExecutor } from "./execution/sell.js";
+import { RiskJournal } from "./risk/journal.js";
 import type { CopySourceKind, LaunchSourceKind, SniperConfig } from "./types.js";
 
 interface CliOpts {
   config: string;
   dryRun: boolean;
+  emergencyStop?: boolean;
   mode?: string;
   source?: string;
+  mint?: string;
+  amountRaw?: string;
 }
 
 function addSharedOptions(cmd: Command): Command {
@@ -20,7 +25,14 @@ function addSharedOptions(cmd: Command): Command {
     .addOption(
       new Option("--dry-run", "Refuse to send transactions (default)").default(true),
     )
-    .option("--no-dry-run", "Allow live trading path (swap encoding still TODO)");
+    .option(
+      "--no-dry-run",
+      "Allow live trading (encode/sign/send; requires wallet key + SOL)",
+    )
+    .option(
+      "--emergency-stop",
+      "Block all live submits immediately (also: EMERGENCY_STOP=1 or touch EMERGENCY_STOP file)",
+    );
 }
 
 async function boot(
@@ -33,6 +45,7 @@ async function boot(
   const config = loadConfig({
     configPath: opts.config,
     dryRunOverride: opts.dryRun,
+    emergencyStopOverride: opts.emergencyStop === true ? true : undefined,
     launchSourceOverride:
       mode === "launch" ? (sourceOverride as LaunchSourceKind | undefined) : undefined,
     copySourceOverride:
@@ -45,6 +58,13 @@ async function boot(
     maxSolPerTrade: config.maxSolPerTrade,
     slippageBps: config.slippageBps,
     dryRun: config.dryRun,
+    risk: {
+      dailySolCap: config.risk.dailySolCap,
+      maxOpenPositions: config.risk.maxOpenPositions,
+      minLiquiditySol: config.risk.minLiquiditySol,
+      dailyLossLimitSol: config.risk.dailyLossLimitSol,
+      emergencyStop: config.risk.emergencyStop,
+    },
   });
 
   const connection = createConnection(config);
@@ -70,7 +90,7 @@ async function runLaunch(opts: CliOpts): Promise<void> {
 
   if (!config.dryRun) {
     log.warn(
-      "dry-run OFF — live swap encoding is not implemented; detection will run but buys refuse to broadcast",
+      "dry-run OFF — live buys will be signed and broadcast (Pump.fun / Jupiter)",
     );
   }
 
@@ -83,12 +103,48 @@ async function runCopy(opts: CliOpts): Promise<void> {
 
   if (!config.dryRun) {
     log.warn(
-      "dry-run OFF — live swap encoding is not implemented; watching will run but mirrored buys refuse to broadcast",
+      "dry-run OFF — mirrored buys will be signed and broadcast (Pump.fun / Jupiter)",
     );
   }
 
   const trader = createCopyTrader();
   await trader.start(config);
+}
+
+async function runSell(opts: CliOpts): Promise<void> {
+  const config = await boot(opts, "ready");
+  if (!opts.mint) {
+    throw new Error("sell requires --mint <pubkey>");
+  }
+
+  if (!config.dryRun) {
+    log.warn(
+      "dry-run OFF — sell will broadcast via Jupiter and update daily-loss journal",
+    );
+  }
+
+  const connection = createConnection(config);
+  const journal = RiskJournal.fromConfig(config.risk);
+  const seller = createSellExecutor({ connection, config, journal });
+  const result = await seller.execute({
+    mint: opts.mint,
+    amountRaw: opts.amountRaw ? BigInt(opts.amountRaw) : undefined,
+    slippageBps: config.slippageBps,
+    dryRun: config.dryRun,
+  });
+
+  if (result.ok) {
+    log.info("sell result", {
+      detail: result.detail,
+      signature: result.signature,
+      proceedsSol: result.proceedsSol,
+      lossSol: result.lossSol,
+      dailyLossSol: result.dailyLossSol,
+    });
+  } else {
+    log.warn("sell result", { detail: result.detail });
+    process.exitCode = 1;
+  }
 }
 
 function wrap(action: (opts: CliOpts) => Promise<void>) {
@@ -110,7 +166,7 @@ addSharedOptions(
   program
     .name("sniper")
     .description("Solana memecoin sniper CLI")
-    .version("0.3.0"),
+    .version("0.4.0"),
 ).option(
   "--mode <mode>",
   "Legacy entry mode: ready | launch | copy (prefer subcommands)",
@@ -140,6 +196,23 @@ addSharedOptions(
     ),
 ).action(wrap(runCopy));
 
+addSharedOptions(
+  program
+    .command("sell")
+    .description(
+      "Sell an open position (Jupiter token→SOL); auto-updates daily loss journal",
+    )
+    .requiredOption("--mint <pubkey>", "Token mint to sell")
+    .option(
+      "--amount-raw <u64>",
+      "Raw token amount (default: full ATA / journal tokenAmountRaw)",
+    ),
+).action(
+  wrap(async (opts) => {
+    await runSell(opts);
+  }),
+);
+
 // Default / legacy: `sniper --dry-run` or `sniper --mode launch`
 program.action(
   wrap(async (opts) => {
@@ -156,7 +229,11 @@ program.action(
       await runCopy(opts);
       return;
     }
-    log.error(`unknown mode: ${opts.mode} (use ready | launch | copy)`);
+    if (mode === "sell") {
+      await runSell(opts);
+      return;
+    }
+    log.error(`unknown mode: ${opts.mode} (use ready | launch | copy | sell)`);
     process.exitCode = 1;
   }),
 );

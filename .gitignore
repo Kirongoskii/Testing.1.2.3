@@ -9,3 +9,5 @@ wallet.json
 .DS_Store
 *.log
 .cursor/
+EMERGENCY_STOP
+data/

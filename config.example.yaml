@@ -13,6 +13,22 @@ slippageBps: 100
 # Default true — CLI refuses to broadcast txs while dry-run is on
 dryRun: true
 
+# Fast risk gates (live path). Prefer O(1)/cached checks — see README.
+risk:
+  dailySolCap: 0.25
+  maxOpenPositions: 3
+  minLiquiditySol: 20
+  allowUnknownLiquidity: true
+  dailyLossLimitSol: 0.1
+  # Same-mint duplicate window (ms). 0 = refuse forever once bought.
+  duplicateBuyWindowMs: 86400000
+  # Abort if live reserves dropped ≥ this many bps vs signal baseline (5000 = 50%)
+  liquidityCollapseBps: 5000
+  emergencyStop: false
+  # touch this file (or EMERGENCY_STOP=1 / --emergency-stop) to block all live submits
+  emergencyStopPath: ./EMERGENCY_STOP
+  journalPath: ./data/risk-journal.json
+
 # New-launch sniping (Pump.fun / Raydium-class)
 launch:
   # Raise for live ops to space buys; 0 is fine for mock demos
@@ -29,8 +45,8 @@ launch:
   filters:
     requireNoMintAuthority: true
     requireNoFreezeAuthority: true
-    # 0 disables liquidity floor; set e.g. 1 for 1 SOL minimum when known
-    minLiquiditySol: 0
+    # Align with risk.minLiquiditySol; 0 disables at filter stage
+    minLiquiditySol: 20
     allowUnknownLiquidity: true
     allowUnknownAuthorities: true
     maxNameLength: 32

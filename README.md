@@ -1,12 +1,12 @@
 # Solana sniper (CLI)
 
-TypeScript Node CLI for Solana memecoin sniping. **Phase 2 launch sniping** and **phase 3 wallet copy-trading** both run in dry-run by default (mock fixtures or RPC log subscriptions). Live swap encoding is not implemented yet — buys are logged / refused, never broadcast.
+TypeScript Node CLI for Solana memecoin sniping. **Phase 2 launch sniping** and **phase 3 wallet copy-trading** share a `BuyExecutor`. Dry-run is the default. Live `--no-dry-run` encodes and submits buys (Pump.fun `buy_exact_sol_in`, or Jupiter for Raydium / unknown / graduated curves).
 
 ## Requirements
 
 - Node.js 20+
-- A Solana RPC URL (public or private)
-- Optional: a local keypair JSON file (path only configured; keys are never committed)
+- A Solana RPC URL (private/dedicated recommended for `logs` mode)
+- For live trades: a local keypair JSON file with enough SOL for spend + ATA rent + fees
 
 ## Setup
 
@@ -70,8 +70,6 @@ Public RPC websockets are often rate-limited or flaky. Prefer a private RPC for 
 
 ## Run wallet copy-trading (dry-run)
 
-Default copy source is **mock** — emits fixture wallet buys, applies filters/size caps, logs dry-run mirrors, exits:
-
 ```bash
 npm run sniper -- copy --dry-run
 ```
@@ -79,8 +77,6 @@ npm run sniper -- copy --dry-run
 You should see copy candidates, at least one filter reject (blacklisted mint fixture), and `DRY-RUN buy` lines with `source: "copy"`.
 
 ### Live wallet watching (best-effort)
-
-Subscribe to `onLogs` for each wallet in `copyTrade.wallets`:
 
 ```bash
 # config.yaml: copyTrade.wallets: ["YourTargetWallet..."]
@@ -103,12 +99,98 @@ npm run sniper -- copy --dry-run --source logs
 - **Program filters** — empty `programAllowlist` defaults to Pump.fun + Raydium + Jupiter v6; `programBlacklist` always excludes
 - **Cooldown** — `cooldownMs` between successful mirrored intents
 
-### Live path
+## Live buys (`--no-dry-run`)
 
-`--no-dry-run` runs watching and filters, but the shared buy executor **refuses to broadcast** until swap instruction encoding lands (see TODO in `src/execution/buy.ts`).
+Live mode **builds, signs, and broadcasts** swaps when all gates pass:
+
+1. `--no-dry-run` (or `dryRun: false` / `DRY_RUN=false`)
+2. Readable wallet key at `walletKeyPath` (solana-keygen JSON byte array)
+3. Fast risk gates (below) + `amountSol` within `maxSolPerTrade`
+4. Wallet SOL balance ≥ spend + ~0.01 SOL headroom (ATA rent / fees)
+5. Valid mint pubkey (mock fixture mints are refused)
+
+### Risk gates (defaults)
+
+| Gate | Default | Hot path |
+| --- | --- | --- |
+| `maxSolPerTrade` | 0.05 SOL | O(1) |
+| `risk.dailySolCap` | 0.25 SOL / UTC day | O(1) journal counter |
+| `risk.maxOpenPositions` | 3 | O(1) counter |
+| `risk.minLiquiditySol` | 20 SOL | O(1) from `intent.meta.liquiditySol` (prefetched at detect/filter) |
+| `risk.dailyLossLimitSol` | 0.10 SOL | O(1) journal counter |
+| Duplicate mint | `duplicateBuyWindowMs` 24h (0 = forever) | O(1) map / open-position scan |
+| LP / reserve collapse | `liquidityCollapseBps` 5000 (50%) | Pump: reuse bonding-curve `getAccountInfo` already fetched for encode — **no extra RPC** |
+| Emergency stop | off | O(1): `risk.emergencyStop`, `EMERGENCY_STOP=1`, `--emergency-stop`, or `touch ./EMERGENCY_STOP` |
+
+**RPC that stays async / prefetched (not on the sync gate path):**
+
+- Wallet `getBalance` before send
+- Pump global / bonding-curve / mint `getAccountInfo` during encode (collapse check piggybacks here)
+- Launch filter mint/freeze authority lookups
+- Jupiter quote HTTP for Raydium / unknown venues
+
+Arm emergency stop without restarting:
 
 ```bash
-npm run sniper -- copy --no-dry-run --source mock
+touch EMERGENCY_STOP
+# or
+EMERGENCY_STOP=1 npm run sniper -- launch --no-dry-run --source logs
+# or
+npm run sniper -- launch --no-dry-run --emergency-stop --source logs
+```
+
+### Venue routing
+
+| Venue | Path |
+| --- | --- |
+| `pumpfun` | Native `buy_exact_sol_in` on the bonding curve (creates user ATA if needed). Liquidity-gate failures do **not** fall back to Jupiter. Cashback coins skip native encode (`TODO(cashback)`) and try Jupiter. Token-2022 mint owner is handled for ATAs. |
+| `raydium` / `unknown` | Live AMM v4 SOL-vault reserve check when `meta.poolId` / `quoteVault` is present, then Jupiter ExactIn SOL → mint |
+
+Logs include mint, SOL spent (intent), expected/min tokens (Pump), Jupiter out amount, and the submitted signature, then confirmation. Successful buys update `risk.journalPath` (daily spend + open positions).
+
+### Sells → daily loss
+
+```bash
+npm run sniper -- sell --mint <TOKEN_MINT> --dry-run
+# live:
+npm run sniper -- sell --mint <TOKEN_MINT> --no-dry-run
+```
+
+Live sells use Jupiter (token → SOL), then `journal.recordSell` computes `lossSol = max(0, costBasis - proceeds)` and accrues `dailyLossSol` so the daily loss limit is enforced on later buys.
+
+### Mainnet / private RPC (real SOL)
+
+```bash
+# 1. Fund a dedicated hot wallet; export keypair JSON (never commit).
+# 2. Point config at a reliable RPC + that wallet path.
+# 3. Keep maxSolPerTrade tiny (e.g. 0.01) and raise slippage for launches.
+
+npm run sniper -- launch --no-dry-run --source logs
+# or
+npm run sniper -- copy --no-dry-run --source logs
+```
+
+**Needed for a successful submit:**
+
+- Working RPC (HTTP + websocket for `logs`)
+- Wallet key file on disk
+- Enough SOL for `maxSolPerTrade` + ATA rent + priority fees
+- For Pump launches: an active (non-migrated) SOL-paired bonding curve
+- For Raydium / graduated tokens: Jupiter must find a route (brand-new pools may lag)
+
+Mock + `--no-dry-run` will attempt live encode against fixture mints and **fail gates** (invalid mint) or RPC lookups — use `logs` + real events for end-to-end live tests.
+
+### Devnet note
+
+Pump.fun program state and Jupiter mainnet routes are **mainnet-oriented**. Devnet dry-run / readiness works; live Pump buys generally need mainnet (or a cluster where those programs and curves exist).
+
+## Tests
+
+Unit/fixture tests cover encode math, PDAs, instruction bytes, wallet load, risk gates (cap/dup/LP/e-stop), and live safety gates — no SOL is spent:
+
+```bash
+npm test
+npm run typecheck
 ```
 
 ## Project layout
@@ -118,11 +200,20 @@ src/
   index.ts                 CLI entry (commander subcommands)
   config.ts                YAML + env + CLI overrides
   rpc.ts                   Connection + slot/health probe
+  wallet.ts                Load keypair JSON (never logs secrets)
   logger.ts                Simple timestamped logs
   types.ts                 Config + mode interfaces
   execution/
     types.ts               Shared SwapIntent / BuyExecutor / CopySignal
-    buy.ts                 Dry-run logger + live gate (TODO encode)
+    buy.ts                 Dry-run + live encode/sign/send + risk gates
+    sell.ts                Jupiter sell + journal.recordSell
+    pumpfun.ts             PDAs, curve decode, buy_exact_sol_in
+    raydium.ts             AMM v4 decode + live SOL vault liquidity
+    jupiter.ts             Jupiter quote + swap tx build
+    *.test.ts              Fixture / gate tests
+  risk/
+    gates.ts               O(1) risk / e-stop / liquidity helpers
+    journal.ts             Daily spend / open positions / sell→loss
   launch/
     programs.ts            Pump.fun / Raydium program IDs
     detect.ts              mock fixtures + RPC logs detector
@@ -141,6 +232,6 @@ config.example.yaml
 ## Safety
 
 - Dry-run is the default. No transactions are broadcast in dry-run.
-- Live buys are gated until swap encoding is implemented.
+- Live requires an explicit `--no-dry-run` plus a local wallet key and balance checks.
 - Wallet material stays on disk under a path you configure; this CLI does not print private keys.
-- Use a dedicated hot wallet with small balances when live trading is eventually enabled.
+- Use a dedicated hot wallet with small balances for live trading.
